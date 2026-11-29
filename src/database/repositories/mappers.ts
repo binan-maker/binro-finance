@@ -1,5 +1,6 @@
 import { DEFAULT_CURRENCY_CODE, type CurrencyConfig } from '@/constants/currencies';
 import type {
+  AccountRow,
   AppSettingsRow,
   BudgetRow,
   CategoryRow,
@@ -12,6 +13,7 @@ import type {
   TransactionRow,
 } from '@/types/database';
 import type {
+  Account,
   AppNotification,
   AppSettings,
   Budget,
@@ -34,6 +36,7 @@ export function mapTransactionRow(
     title: row.title,
     amountMinor: row.amount_minor,
     currencyCode: row.currency_code?.trim().toUpperCase() || fallbackCurrencyCode,
+    accountId: row.account_id ?? null,
     categoryId: row.category_id,
     categoryNameSnapshot: row.category_name_snapshot ?? 'Other',
     paymentMethodId: row.payment_method_id ?? null,
@@ -41,6 +44,27 @@ export function mapTransactionRow(
     tagIds,
     transactionDate: row.transaction_date,
     note: row.note,
+    createdAt: row.created_at,
+    updatedAt: row.updated_at,
+  };
+}
+
+export function mapAccountRow(row: AccountRow): Account {
+  return {
+    id: row.id,
+    name: row.name,
+    type: row.type,
+    isSavingsAccount: row.is_savings_account === 1,
+    currencyCode: row.currency_code.trim().toUpperCase(),
+    openingBalanceMinor: row.opening_balance_minor ?? 0,
+    openingDebtMinor: row.opening_debt_minor ?? 0,
+    creditLimitMinor: row.credit_limit_minor ?? null,
+    icon: row.icon ?? 'wallet',
+    color: row.color ?? '#10B981',
+    includeInNetWorth: row.include_in_net_worth !== 0,
+    isDefault: row.is_default === 1,
+    isArchived: row.is_archived === 1,
+    sortOrder: row.sort_order ?? 0,
     createdAt: row.created_at,
     updatedAt: row.updated_at,
   };

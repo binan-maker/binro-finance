@@ -18,7 +18,7 @@ import {
   calculatePeriodSummary,
   getDashboardPeriodRanges,
   getDistinctTransactionCurrencies,
-  summarizeTransactions,
+  summarizeCurrencyAccounts,
 } from '@/services/calculations/financialCalculations';
 import { useAppStore } from '@/store/app-store';
 import type { DashboardPeriod } from '@/types/reports';
@@ -43,6 +43,7 @@ export default function HomeScreen() {
   const { width } = useWindowDimensions();
 
   const settings = useAppStore((s) => s.settings);
+  const accounts = useAppStore((s) => s.accounts);
   const categories = useAppStore((s) => s.categories);
   const currencies = useAppStore((s) => s.currencies);
   const transactions = useAppStore((s) => s.transactions);
@@ -72,8 +73,9 @@ export default function HomeScreen() {
         transactions,
         settings.currencyCode,
         settings.openingBalanceCurrencyCode,
+        accounts,
       ),
-    [transactions, settings.currencyCode, settings.openingBalanceCurrencyCode],
+    [transactions, settings.currencyCode, settings.openingBalanceCurrencyCode, accounts],
   );
 
   const activeCurrencyCode =
@@ -86,20 +88,9 @@ export default function HomeScreen() {
     [period, todayISO, transactions],
   );
 
-  const overallSummary = useMemo(
-    () =>
-      summarizeTransactions(
-        transactions,
-        settings.openingBalanceMinor,
-        activeCurrencyCode,
-        settings.openingBalanceCurrencyCode,
-      ),
-    [
-      transactions,
-      settings.openingBalanceMinor,
-      activeCurrencyCode,
-      settings.openingBalanceCurrencyCode,
-    ],
+  const accountSummary = useMemo(
+    () => summarizeCurrencyAccounts(accounts, transactions, activeCurrencyCode),
+    [accounts, transactions, activeCurrencyCode],
   );
 
   const periodSummary = useMemo(
@@ -308,11 +299,32 @@ export default function HomeScreen() {
           numberOfLines={1}
           adjustsFontSizeToFit
           minimumFontScale={0.55}>
-          {formatMoney(overallSummary.currentBalanceMinor, activeCurrencyCode, {
+          {formatMoney(accountSummary.netPositionMinor, activeCurrencyCode, {
             catalog: currencies,
             symbolSpace: true,
           })}
         </Text>
+
+        {accountSummary.totalDebtMinor > 0 || accountSummary.totalCreditSurplusMinor > 0 ? (
+          <Text style={[styles.accountBreakdownLine, { color: mutedLabelColor }]} numberOfLines={1}>
+            Assets{' '}
+            {formatMoney(accountSummary.totalAssetsMinor, activeCurrencyCode, {
+              catalog: currencies,
+            })}
+            {accountSummary.totalDebtMinor > 0
+              ? ` · Card Debt ${formatMoney(accountSummary.totalDebtMinor, activeCurrencyCode, {
+                  catalog: currencies,
+                })}`
+              : ''}
+            {accountSummary.totalCreditSurplusMinor > 0
+              ? ` · Card Credit ${formatMoney(
+                  accountSummary.totalCreditSurplusMinor,
+                  activeCurrencyCode,
+                  { catalog: currencies },
+                )}`
+              : ''}
+          </Text>
+        ) : null}
 
         <View style={styles.balanceBottomRow}>
           <View style={styles.comparisonRow}>
@@ -361,9 +373,17 @@ export default function HomeScreen() {
             )}
           </View>
 
-          <View style={[styles.balanceIconSquare, { backgroundColor: balanceIconBg }]}>
+          <Pressable
+            onPress={() => router.push('/accounts')}
+            accessibilityRole="button"
+            accessibilityLabel="Open Accounts"
+            style={({ pressed }) => [
+              styles.balanceIconSquare,
+              { backgroundColor: balanceIconBg },
+              pressed && styles.pressed,
+            ]}>
             <Ionicons name="stats-chart" size={18} color="#FFFFFF" />
-          </View>
+          </Pressable>
         </View>
       </AppCard>
 
@@ -641,6 +661,10 @@ const styles = StyleSheet.create({
   balanceValue: {
     fontWeight: '800',
     letterSpacing: -0.6,
+  },
+  accountBreakdownLine: {
+    fontSize: 12,
+    fontWeight: '600',
   },
   balanceBottomRow: {
     flexDirection: 'row',

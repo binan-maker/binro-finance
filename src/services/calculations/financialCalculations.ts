@@ -1,5 +1,6 @@
 import { DEFAULT_CURRENCY_CODE } from '@/constants/currencies';
 import type {
+  Account,
   AppSettings,
   Budget,
   BudgetPeriod,
@@ -10,11 +11,13 @@ import type {
   TransactionType,
 } from '@/types/models';
 import type {
+  AccountBalanceSummary,
   BudgetHealthStatus,
   BudgetOverviewStats,
   BudgetProgress,
   CategoryBreakdownItem,
   ComparisonBucket,
+  CurrencyAccountsSummary,
   CurrencySummary,
   DailyTotalItem,
   DashboardPeriod,
@@ -181,10 +184,168 @@ export function summarizeTransactions(
   };
 }
 
+export function calculateAccountBalanceSummary(
+  account: Account,
+  transactions: readonly Transaction[],
+): AccountBalanceSummary {
+  const normalizedCurrency = account.currencyCode.trim().toUpperCase();
+  let totalIncomeMinor = 0;
+  let totalExpensesMinor = 0;
+  let transactionCount = 0;
+
+  for (const tx of transactions) {
+    if (tx.accountId !== account.id) continue;
+    if ((tx.currencyCode || normalizedCurrency).trim().toUpperCase() !== normalizedCurrency) {
+      continue;
+    }
+    transactionCount += 1;
+    if (tx.type === 'income') {
+      totalIncomeMinor += tx.amountMinor;
+    } else {
+      totalExpensesMinor += tx.amountMinor;
+    }
+  }
+
+  const netMovementMinor = calculateNetMovementMinor(totalIncomeMinor, totalExpensesMinor);
+
+  if (account.type === 'credit_card') {
+    const rawDebtMinor = account.openingDebtMinor + totalExpensesMinor - totalIncomeMinor;
+    const debtMinor = Math.max(0, rawDebtMinor);
+    const creditSurplusMinor = Math.max(0, -rawDebtMinor);
+    return {
+      account,
+      currencyCode: normalizedCurrency,
+      openingBalanceMinor: 0,
+      openingDebtMinor: account.openingDebtMinor,
+      creditLimitMinor: account.creditLimitMinor ?? null,
+      totalIncomeMinor,
+      totalExpensesMinor,
+      netMovementMinor,
+      transactionCount,
+      assetBalanceMinor: 0,
+      debtMinor,
+      creditSurplusMinor,
+      rawDebtMinor,
+      signedNetMinor: -rawDebtMinor,
+    };
+  }
+
+  const assetBalanceMinor = calculateCurrentBalanceMinor(
+    account.openingBalanceMinor,
+    totalIncomeMinor,
+    totalExpensesMinor,
+  );
+
+  return {
+    account,
+    currencyCode: normalizedCurrency,
+    openingBalanceMinor: account.openingBalanceMinor,
+    openingDebtMinor: 0,
+    creditLimitMinor: null,
+    totalIncomeMinor,
+    totalExpensesMinor,
+    netMovementMinor,
+    transactionCount,
+    assetBalanceMinor,
+    debtMinor: 0,
+    creditSurplusMinor: 0,
+    rawDebtMinor: 0,
+    signedNetMinor: assetBalanceMinor,
+  };
+}
+
+export function summarizeCurrencyAccounts(
+  accounts: readonly Account[],
+  transactions: readonly Transaction[],
+  currencyCode: string,
+): CurrencyAccountsSummary {
+  const normalizedCurrency = currencyCode.trim().toUpperCase() || DEFAULT_CURRENCY_CODE;
+  const scopedAccounts = accounts.filter(
+    (a) => a.currencyCode.trim().toUpperCase() === normalizedCurrency,
+  );
+
+  const accountSummaries = scopedAccounts.map((acc) =>
+    calculateAccountBalanceSummary(acc, transactions),
+  );
+
+  let totalAssetsMinor = 0;
+  let totalDebtMinor = 0;
+  let totalCreditSurplusMinor = 0;
+  let netPositionMinor = 0;
+  let activeAccountCount = 0;
+  let archivedAccountCount = 0;
+  let creditCardCount = 0;
+
+  for (const summary of accountSummaries) {
+    if (summary.account.isArchived) {
+      archivedAccountCount += 1;
+    } else {
+      activeAccountCount += 1;
+    }
+    if (summary.account.type === 'credit_card') {
+      creditCardCount += 1;
+    }
+
+    if (!summary.account.includeInNetWorth) {
+      continue;
+    }
+
+    if (summary.account.type === 'credit_card') {
+      totalDebtMinor += summary.debtMinor;
+      if (summary.creditSurplusMinor > 0) {
+        totalCreditSurplusMinor += summary.creditSurplusMinor;
+        totalAssetsMinor += summary.creditSurplusMinor;
+      }
+      netPositionMinor += summary.signedNetMinor;
+    } else {
+      totalAssetsMinor += summary.assetBalanceMinor;
+      netPositionMinor += summary.assetBalanceMinor;
+    }
+  }
+
+  return {
+    currencyCode: normalizedCurrency,
+    accounts: accountSummaries,
+    totalAssetsMinor,
+    totalDebtMinor,
+    totalCreditSurplusMinor,
+    netPositionMinor,
+    activeAccountCount,
+    archivedAccountCount,
+    creditCardCount,
+  };
+}
+
+export function summarizeAccountsByCurrency(
+  accounts: readonly Account[],
+  transactions: readonly Transaction[],
+  preferredCurrency: string = DEFAULT_CURRENCY_CODE,
+): CurrencyAccountsSummary[] {
+  const normalizedPreferred = preferredCurrency.trim().toUpperCase();
+  const currencySet = new Set<string>();
+  for (const acc of accounts) {
+    if (acc.currencyCode) {
+      currencySet.add(acc.currencyCode.trim().toUpperCase());
+    }
+  }
+  if (currencySet.size === 0 && normalizedPreferred) {
+    currencySet.add(normalizedPreferred);
+  }
+
+  return Array.from(currencySet)
+    .sort((a, b) => {
+      if (a === normalizedPreferred) return -1;
+      if (b === normalizedPreferred) return 1;
+      return a.localeCompare(b);
+    })
+    .map((code) => summarizeCurrencyAccounts(accounts, transactions, code));
+}
+
 export function getDistinctTransactionCurrencies(
   transactions: readonly Transaction[],
   preferredCurrency: string,
   openingCurrency?: string,
+  accounts?: readonly Account[],
 ): string[] {
   const set = new Set<string>();
   if (preferredCurrency) {
@@ -192,6 +353,13 @@ export function getDistinctTransactionCurrencies(
   }
   if (openingCurrency) {
     set.add(openingCurrency.trim().toUpperCase());
+  }
+  if (accounts) {
+    for (const acc of accounts) {
+      if (!acc.isArchived && acc.currencyCode) {
+        set.add(acc.currencyCode.trim().toUpperCase());
+      }
+    }
   }
   for (const tx of transactions) {
     if (tx.currencyCode) {

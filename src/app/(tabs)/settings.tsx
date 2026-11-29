@@ -1,14 +1,12 @@
 import Ionicons from '@expo/vector-icons/Ionicons';
 import { Image } from 'expo-image';
-import { useFocusEffect, useRouter } from 'expo-router';
-import { useCallback, useState } from 'react';
+import { useRouter } from 'expo-router';
+import { useState } from 'react';
 import { Pressable, StyleSheet, Switch, Text, View } from 'react-native';
 
 import {
-  AppButton,
   AppCard,
   AppHeader,
-  AppInput,
   AppScreen,
   BottomSheetModal,
   GoogleSignInButton,
@@ -22,13 +20,11 @@ import { resolveLocalImageUri } from '@/services/images/localImageStorage';
 import { useAppStore } from '@/store/app-store';
 import type { DateFormatPreference, ThemePreference } from '@/types/models';
 import { formatDateForDisplay, getTodayISODate } from '@/utils/date';
-import { formatMinorToMajorInput, formatMoney } from '@/utils/money';
 import {
   getProfileInitials,
   PROFILE_AVATAR_COLOR,
   shouldPromptProfileCompletion,
 } from '@/utils/profile';
-import { validateNonNegativeAmountInput } from '@/utils/validation';
 
 const THEME_OPTIONS: readonly SegmentOption<ThemePreference>[] = [
   { label: 'System', value: 'system' },
@@ -48,42 +44,21 @@ export default function SettingsScreen() {
   const router = useRouter();
 
   const settings = useAppStore((s) => s.settings);
+  const accounts = useAppStore((s) => s.accounts);
   const currencies = useAppStore((s) => s.currencies);
   const authUser = useAppStore((s) => s.authUser);
   const authBusy = useAppStore((s) => s.authBusy);
   const syncState = useAppStore((s) => s.syncState);
   const signInWithGoogle = useAppStore((s) => s.signInWithGoogle);
   const updateSettings = useAppStore((s) => s.updateSettings);
-  const openingBalanceDraft = useAppStore((s) => s.openingBalanceDraft);
-  const setOpeningBalanceDraft = useAppStore((s) => s.setOpeningBalanceDraft);
 
   const [dateModalVisible, setDateModalVisible] = useState(false);
-  const [balanceModalVisible, setBalanceModalVisible] = useState(false);
-
-  const [balanceInput, setBalanceInput] = useState('');
-  const [balanceCurrencyInput, setBalanceCurrencyInput] = useState(
-    settings.openingBalanceCurrencyCode || settings.currencyCode,
-  );
-  const [balanceError, setBalanceError] = useState<string | null>(null);
-  const [savingBalance, setSavingBalance] = useState(false);
   const [statusError, setStatusError] = useState<string | null>(null);
   const [authError, setAuthError] = useState<string | null>(null);
   const [failedAvatarUri, setFailedAvatarUri] = useState<string | null>(null);
 
-  useFocusEffect(
-    useCallback(() => {
-      if (openingBalanceDraft?.reopenOnFocus) {
-        setBalanceCurrencyInput(openingBalanceDraft.currencyCode);
-        setBalanceInput(openingBalanceDraft.amountText);
-        setBalanceError(null);
-        setBalanceModalVisible(true);
-        setOpeningBalanceDraft(null);
-      }
-    }, [openingBalanceDraft, setOpeningBalanceDraft]),
-  );
-
   const activeCurrency = getCurrencyConfig(settings.currencyCode, currencies);
-  const openingCurrency = getCurrencyConfig(balanceCurrencyInput, currencies);
+  const activeAccountCount = accounts.filter((a) => !a.isArchived).length;
   const todayISO = getTodayISODate();
 
   const avatarImageUri =
@@ -104,42 +79,6 @@ export default function SettingsScreen() {
     : syncState.linkedUserEmail
       ? 'Signed Out'
       : 'Local Device';
-
-  const openBalanceEditor = () => {
-    const obCurrency = settings.openingBalanceCurrencyCode || settings.currencyCode;
-    setBalanceCurrencyInput(obCurrency);
-    setBalanceInput(
-      formatMinorToMajorInput(settings.openingBalanceMinor, obCurrency, currencies),
-    );
-    setBalanceError(null);
-    setBalanceModalVisible(true);
-  };
-
-  const handleSaveOpeningBalance = async () => {
-    if (savingBalance) return;
-    const validation = validateNonNegativeAmountInput(
-      balanceInput,
-      balanceCurrencyInput,
-      currencies,
-    );
-    if (!validation.valid || validation.value === undefined) {
-      setBalanceError(validation.error ?? 'Enter a valid non-negative balance.');
-      return;
-    }
-
-    setSavingBalance(true);
-    try {
-      await updateSettings({
-        openingBalanceMinor: validation.value,
-        openingBalanceCurrencyCode: balanceCurrencyInput,
-      });
-      setBalanceModalVisible(false);
-    } catch {
-      setBalanceError('Failed to save opening balance.');
-    } finally {
-      setSavingBalance(false);
-    }
-  };
 
   const handleThemeChange = async (nextTheme: ThemePreference) => {
     setStatusError(null);
@@ -329,19 +268,6 @@ export default function SettingsScreen() {
 
         <View style={[styles.divider, { backgroundColor: theme.border }]} />
 
-        <SettingsRow
-          icon="wallet-outline"
-          label="Opening Balance"
-          value={formatMoney(
-            settings.openingBalanceMinor,
-            settings.openingBalanceCurrencyCode,
-            { catalog: currencies },
-          )}
-          onPress={openBalanceEditor}
-        />
-
-        <View style={[styles.divider, { backgroundColor: theme.border }]} />
-
         <View style={styles.staticRow}>
           <View style={styles.rowLeft}>
             <Ionicons
@@ -367,6 +293,13 @@ export default function SettingsScreen() {
       <AppCard>
         <Text style={[styles.sectionTitle, { color: theme.text }]}>Manage</Text>
 
+        <SettingsRow
+          icon="wallet-outline"
+          label="Accounts"
+          value={`${activeAccountCount} active`}
+          onPress={() => router.push('/accounts')}
+        />
+        <View style={[styles.divider, { backgroundColor: theme.border }]} />
         <SettingsRow
           icon="grid-outline"
           label="Categories"
@@ -470,78 +403,6 @@ export default function SettingsScreen() {
               </Pressable>
             );
           })}
-        </View>
-      </BottomSheetModal>
-
-      <BottomSheetModal
-        visible={balanceModalVisible}
-        onClose={() => setBalanceModalVisible(false)}
-        variant="center"
-        keyboardAvoiding>
-        <View style={styles.sheetHeader}>
-          <Text style={[styles.modalTitle, { color: theme.text }]}>
-            Edit Opening Balance
-          </Text>
-          <Pressable
-            onPress={() => setBalanceModalVisible(false)}
-            hitSlop={8}
-            accessibilityRole="button"
-            accessibilityLabel="Close opening balance editor">
-            <Ionicons name="chevron-down" size={22} color={theme.textSecondary} />
-          </Pressable>
-        </View>
-
-        <Pressable
-          onPress={() => {
-            setOpeningBalanceDraft({
-              currencyCode: balanceCurrencyInput,
-              amountText: balanceInput,
-              reopenOnFocus: true,
-            });
-            setBalanceModalVisible(false);
-            router.push('/currency?mode=openingBalance');
-          }}
-          style={[
-            styles.currencyPickButton,
-            { backgroundColor: theme.surfaceElevated, borderColor: theme.border },
-          ]}>
-          <Text style={[styles.rowTitle, { color: theme.text }]}>
-            Currency: {openingCurrency.code} ({openingCurrency.symbol})
-          </Text>
-          <Ionicons name="chevron-forward" size={16} color={theme.textMuted} />
-        </Pressable>
-
-        <AppInput
-          label="Opening Balance"
-          prefix={openingCurrency.symbol}
-          value={balanceInput}
-          onChangeText={(text) => {
-            setBalanceInput(text);
-            if (balanceError) setBalanceError(null);
-          }}
-          keyboardType={
-            openingCurrency.minorUnits === 0 ? 'number-pad' : 'decimal-pad'
-          }
-          error={balanceError}
-        />
-        <View style={styles.dialogButtons}>
-          <View style={styles.flex1}>
-            <AppButton
-              label="Cancel"
-              variant="outline"
-              onPress={() => setBalanceModalVisible(false)}
-              disabled={savingBalance}
-              fullWidth
-            />
-          </View>
-          <View style={styles.flex1}>
-            <AppButton
-              label="Save"
-              onPress={() => void handleSaveOpeningBalance()}
-              loading={savingBalance}
-              fullWidth
-            />
-          </View>
         </View>
       </BottomSheetModal>
 
@@ -668,15 +529,6 @@ const styles = StyleSheet.create({
     alignItems: 'center',
     justifyContent: 'space-between',
   },
-  currencyPickButton: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    justifyContent: 'space-between',
-    borderRadius: Radius.md,
-    borderWidth: 1,
-    paddingHorizontal: Spacing.three - 2,
-    paddingVertical: Spacing.two + 3,
-  },
   modalTitle: {
     fontSize: 18,
     fontWeight: '700',
@@ -700,13 +552,6 @@ const styles = StyleSheet.create({
   modalItemSub: {
     fontSize: 12,
     marginTop: 2,
-  },
-  dialogButtons: {
-    flexDirection: 'row',
-    gap: Spacing.two,
-  },
-  flex1: {
-    flex: 1,
   },
   accountSummaryRow: {
     flexDirection: 'row',

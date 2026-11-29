@@ -6,6 +6,7 @@ export const repositories = createRepositories(getDatabase);
 
 export {
   createRepositories,
+  SQLiteAccountRepository,
   SQLiteBackupRepository,
   SQLiteBudgetRepository,
   SQLiteCategoryRepository,

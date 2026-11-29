@@ -1,3 +1,4 @@
+import { DEFAULT_CURRENCY_CODE } from '@/constants/currencies';
 import type { SqlDatabaseAdapter } from '@/database/driver';
 import { seedDefaultSettings } from '@/database/migrations/001_initial';
 import {
@@ -5,7 +6,9 @@ import {
   seedDefaultPaymentMethods,
   seedV2DefaultCategoriesSafely,
 } from '@/database/migrations/002_v2_redesign';
+import { ensureDefaultCashAccountRow } from '@/database/migrations/006_v6_accounts';
 import type {
+  AccountRow,
   AppSettingsRow,
   BudgetRow,
   CategoryRow,
@@ -20,6 +23,7 @@ import type {
   TransactionTagRow,
 } from '@/types/database';
 import type {
+  Account,
   AppSettings,
   Budget,
   Category,
@@ -34,6 +38,7 @@ import type {
 import { generateUUID } from '@/utils/uuid';
 
 import {
+  mapAccountRow,
   mapBudgetRow,
   mapCategoryRow,
   mapPaymentMethodRow,
@@ -74,6 +79,7 @@ export interface RemoteSyncPullBundle {
     showHomeBudgetShortcut: boolean;
     updatedAt: string;
   } | null;
+  accounts?: (Account & { deletedAt: string | null })[];
   categories: (Category & { deletedAt: string | null })[];
   paymentMethods: (PaymentMethodRecord & { deletedAt: string | null })[];
   tags: (Tag & { deletedAt: string | null })[];
@@ -327,6 +333,7 @@ export class SQLiteSyncRepository implements ISyncRepository {
     const settingsRow = await db.getFirstAsync<AppSettingsRow>(
       'SELECT * FROM app_settings WHERE id = 1 LIMIT 1',
     );
+    const accounts = await db.getAllAsync<AccountRow>('SELECT * FROM accounts');
     const categories = await db.getAllAsync<CategoryRow>('SELECT * FROM categories');
     const pms = await db.getAllAsync<PaymentMethodRow>('SELECT * FROM payment_methods');
     const tags = await db.getAllAsync<TagRow>('SELECT * FROM tags');
@@ -367,6 +374,22 @@ export class SQLiteSyncRepository implements ISyncRepository {
         await enqueue('settings', 'self', 'upsert', settingsRow.updated_at || now);
       }
 
+      // Non-default accounts first, active default accounts next
+      const orderedAccounts = [...accounts].sort((a, b) => {
+        if (a.is_default !== b.is_default) {
+          return (a.is_default ?? 0) - (b.is_default ?? 0);
+        }
+        return a.created_at.localeCompare(b.created_at);
+      });
+      for (const acc of orderedAccounts) {
+        await enqueue(
+          'account',
+          acc.id,
+          acc.deleted_at ? 'delete' : 'upsert',
+          acc.deleted_at ?? acc.updated_at,
+        );
+      }
+
       // Root categories first, then child categories
       const orderedCats = [...categories].sort((a, b) => {
         if (!a.parent_id && b.parent_id) return -1;
@@ -401,6 +424,7 @@ export class SQLiteSyncRepository implements ISyncRepository {
 
   async getSnapshotForOutbox(items: readonly SyncOutboxRow[]): Promise<{
     settings: AppSettings | null;
+    accountsById: Map<string, Account & { deletedAt: string | null }>;
     categoriesById: Map<string, Category & { deletedAt: string | null }>;
     paymentMethodsById: Map<string, PaymentMethodRecord & { deletedAt: string | null }>;
     tagsById: Map<string, Tag & { deletedAt: string | null }>;
@@ -415,6 +439,7 @@ export class SQLiteSyncRepository implements ISyncRepository {
     const settings = settingsRow ? mapSettingsRow(settingsRow) : null;
     const fallbackCurrency = settings?.currencyCode ?? 'USD';
 
+    const accountsById = new Map<string, Account & { deletedAt: string | null }>();
     const categoriesById = new Map<string, Category & { deletedAt: string | null }>();
     const paymentMethodsById = new Map<string, PaymentMethodRecord & { deletedAt: string | null }>();
     const tagsById = new Map<string, Tag & { deletedAt: string | null }>();
@@ -424,6 +449,15 @@ export class SQLiteSyncRepository implements ISyncRepository {
       { transactionId: string; tagId: string; deletedAt: string | null; updatedAt: string }
     >();
     const budgetsById = new Map<string, Budget & { deletedAt: string | null }>();
+
+    const accountIds = items.filter((i) => i.entity_type === 'account').map((i) => i.entity_id);
+    if (accountIds.length > 0) {
+      const ph = accountIds.map(() => '?').join(', ');
+      const rows = await db.getAllAsync<AccountRow>(`SELECT * FROM accounts WHERE id IN (${ph})`, ...accountIds);
+      for (const r of rows) {
+        accountsById.set(r.id, { ...mapAccountRow(r), deletedAt: r.deleted_at ?? null });
+      }
+    }
 
     const catIds = items.filter((i) => i.entity_type === 'category').map((i) => i.entity_id);
     if (catIds.length > 0) {
@@ -492,6 +526,7 @@ export class SQLiteSyncRepository implements ISyncRepository {
 
     return {
       settings,
+      accountsById,
       categoriesById,
       paymentMethodsById,
       tagsById,
@@ -563,6 +598,119 @@ export class SQLiteSyncRepository implements ISyncRepository {
             bundle.settings.updatedAt,
           );
         }
+      }
+
+      // Accounts (must precede transactions for FK integrity; apply deletions & non-defaults before defaults)
+      const orderedAccounts = [...(bundle.accounts ?? [])].sort((a, b) => {
+        const aDel = a.deletedAt ? 0 : 1;
+        const bDel = b.deletedAt ? 0 : 1;
+        if (aDel !== bDel) return aDel - bDel;
+        const aDef = a.isDefault ? 1 : 0;
+        const bDef = b.isDefault ? 1 : 0;
+        return aDef - bDef;
+      });
+      for (const acc of orderedAccounts) {
+        const existing = await db.getFirstAsync<Pick<AccountRow, 'id' | 'updated_at' | 'deleted_at'>>(
+          'SELECT id, updated_at, deleted_at FROM accounts WHERE id = ? LIMIT 1',
+          acc.id,
+        );
+        const existingStamp = existing ? (existing.deleted_at ?? existing.updated_at) : '';
+        const incomingStamp = acc.deletedAt ?? acc.updatedAt;
+        if (existing && existingStamp > incomingStamp) continue;
+
+        const normalizedCurrency = acc.currencyCode.trim().toUpperCase();
+        let nextName = acc.name.trim();
+        const isDeleted = Boolean(acc.deletedAt);
+        const nextIsDefault =
+          isDeleted || acc.isArchived || acc.type === 'credit_card'
+            ? false
+            : Boolean(acc.isDefault);
+
+        if (!isDeleted) {
+          // Resolve potential name+currency collision against local placeholder rows
+          const nameConflict = await db.getFirstAsync<AccountRow>(
+            `SELECT * FROM accounts
+             WHERE LOWER(name) = LOWER(?)
+               AND UPPER(currency_code) = UPPER(?)
+               AND id != ?
+               AND deleted_at IS NULL
+             LIMIT 1`,
+            nextName,
+            normalizedCurrency,
+            acc.id,
+          );
+          if (nameConflict) {
+            const txCount = await db.getFirstAsync<{ cnt: number }>(
+              'SELECT COUNT(*) AS cnt FROM transactions WHERE account_id = ?',
+              nameConflict.id,
+            );
+            if (nameConflict.id.startsWith('acc-default-') && (txCount?.cnt ?? 0) === 0) {
+              await db.runAsync('DELETE FROM accounts WHERE id = ?', nameConflict.id);
+            } else {
+              nextName = `${nextName.slice(0, 33)} (${acc.id.slice(0, 4)})`;
+            }
+          }
+
+          if (nextIsDefault) {
+            await db.runAsync(
+              `UPDATE accounts
+               SET is_default = 0
+               WHERE UPPER(currency_code) = UPPER(?)
+                 AND id != ?
+                 AND is_default = 1
+                 AND deleted_at IS NULL`,
+              normalizedCurrency,
+              acc.id,
+            );
+          }
+        }
+
+        const safeSavings = acc.type === 'credit_card' ? 0 : acc.isSavingsAccount ? 1 : 0;
+        const safeOpeningBalance = acc.type === 'credit_card' ? 0 : acc.openingBalanceMinor;
+        const safeOpeningDebt = acc.type === 'credit_card' ? acc.openingDebtMinor : 0;
+        const safeCreditLimit = acc.type === 'credit_card' ? acc.creditLimitMinor : null;
+
+        await db.runAsync(
+          `INSERT INTO accounts (
+            id, name, type, is_savings_account, currency_code,
+            opening_balance_minor, opening_debt_minor, credit_limit_minor,
+            icon, color, include_in_net_worth, is_default, is_archived, sort_order,
+            deleted_at, created_at, updated_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          ON CONFLICT(id) DO UPDATE SET
+            name = excluded.name,
+            type = excluded.type,
+            is_savings_account = excluded.is_savings_account,
+            currency_code = excluded.currency_code,
+            opening_balance_minor = excluded.opening_balance_minor,
+            opening_debt_minor = excluded.opening_debt_minor,
+            credit_limit_minor = excluded.credit_limit_minor,
+            icon = excluded.icon,
+            color = excluded.color,
+            include_in_net_worth = excluded.include_in_net_worth,
+            is_default = excluded.is_default,
+            is_archived = excluded.is_archived,
+            sort_order = excluded.sort_order,
+            deleted_at = excluded.deleted_at,
+            updated_at = excluded.updated_at`,
+          acc.id,
+          nextName,
+          acc.type,
+          safeSavings,
+          normalizedCurrency,
+          safeOpeningBalance,
+          safeOpeningDebt,
+          safeCreditLimit,
+          acc.icon,
+          acc.color,
+          acc.includeInNetWorth ? 1 : 0,
+          nextIsDefault ? 1 : 0,
+          acc.isArchived ? 1 : 0,
+          acc.sortOrder ?? 0,
+          acc.deletedAt,
+          acc.createdAt,
+          acc.updatedAt,
+        );
       }
 
       // Root categories before subcategories
@@ -709,6 +857,11 @@ export class SQLiteSyncRepository implements ISyncRepository {
         );
       }
 
+      const settingsForFallback = await db.getFirstAsync<Pick<AppSettingsRow, 'currency_code'>>(
+        'SELECT currency_code FROM app_settings WHERE id = 1 LIMIT 1',
+      );
+      const primaryFallbackCurrency = settingsForFallback?.currency_code ?? DEFAULT_CURRENCY_CODE;
+
       for (const tx of bundle.transactions) {
         const existing = await db.getFirstAsync<Pick<TransactionRow, 'id' | 'updated_at' | 'deleted_at'>>(
           'SELECT id, updated_at, deleted_at FROM transactions WHERE id = ? LIMIT 1',
@@ -718,16 +871,34 @@ export class SQLiteSyncRepository implements ISyncRepository {
         const incomingStamp = tx.deletedAt ?? tx.updatedAt;
         if (existing && existingStamp > incomingStamp) continue;
 
+        let resolvedAccountId: string | null = tx.accountId ?? null;
+        if (resolvedAccountId) {
+          const accRow = await db.getFirstAsync<Pick<AccountRow, 'id'>>(
+            'SELECT id FROM accounts WHERE id = ? LIMIT 1',
+            resolvedAccountId,
+          );
+          if (!accRow) {
+            resolvedAccountId = null;
+          }
+        }
+        if (!resolvedAccountId) {
+          resolvedAccountId = await ensureDefaultCashAccountRow(db, {
+            currencyCode: tx.currencyCode,
+            primaryCurrencyCode: primaryFallbackCurrency,
+          });
+        }
+
         await db.runAsync(
           `INSERT INTO transactions (
-            id, type, title, amount_minor, currency_code, category_id, category_name_snapshot,
+            id, type, title, amount_minor, currency_code, account_id, category_id, category_name_snapshot,
             payment_method_id, payment_method, transaction_date, note, deleted_at, created_at, updated_at
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
           ON CONFLICT(id) DO UPDATE SET
             type = excluded.type,
             title = excluded.title,
             amount_minor = excluded.amount_minor,
             currency_code = excluded.currency_code,
+            account_id = excluded.account_id,
             category_id = excluded.category_id,
             category_name_snapshot = excluded.category_name_snapshot,
             payment_method_id = excluded.payment_method_id,
@@ -741,6 +912,7 @@ export class SQLiteSyncRepository implements ISyncRepository {
           tx.title,
           tx.amountMinor,
           tx.currencyCode,
+          resolvedAccountId,
           tx.categoryId,
           tx.categoryNameSnapshot,
           tx.paymentMethodId,
@@ -778,6 +950,22 @@ export class SQLiteSyncRepository implements ISyncRepository {
     });
   }
 
+  async demoteAccountDefaultFromSync(accountId: string, updatedAt?: string): Promise<void> {
+    const db = await this.getDb();
+    if (updatedAt) {
+      await db.runAsync(
+        'UPDATE accounts SET is_default = 0, updated_at = ? WHERE id = ? AND is_default = 1',
+        updatedAt,
+        accountId,
+      );
+    } else {
+      await db.runAsync(
+        'UPDATE accounts SET is_default = 0 WHERE id = ? AND is_default = 1',
+        accountId,
+      );
+    }
+  }
+
   async resetWorkspaceForAccountSwitch(targetUser: {
     userId: string;
     email: string | null;
@@ -793,6 +981,7 @@ export class SQLiteSyncRepository implements ISyncRepository {
       await db.runAsync('DELETE FROM tags');
       await db.runAsync('DELETE FROM payment_methods');
       await db.runAsync('DELETE FROM categories');
+      await db.runAsync('DELETE FROM accounts');
       await db.runAsync('DELETE FROM notifications');
       await db.runAsync('DELETE FROM app_settings');
 
@@ -800,6 +989,10 @@ export class SQLiteSyncRepository implements ISyncRepository {
       await seedDefaultPaymentMethods(db);
       await seedDefaultCurrencies(db);
       await seedV2DefaultCategoriesSafely(db);
+      await ensureDefaultCashAccountRow(db, {
+        currencyCode: DEFAULT_CURRENCY_CODE,
+        primaryCurrencyCode: DEFAULT_CURRENCY_CODE,
+      });
 
       await db.runAsync(
         `UPDATE sync_state
@@ -953,6 +1146,21 @@ export class SQLiteSyncRepository implements ISyncRepository {
       'SELECT COUNT(*) AS cnt FROM payment_methods WHERE is_builtin = 0 AND deleted_at IS NULL',
     );
     if ((customPmCount?.cnt ?? 0) > 0) return true;
+
+    const customAccountCount = await db.getFirstAsync<{ cnt: number }>(
+      `SELECT COUNT(*) AS cnt FROM accounts
+       WHERE deleted_at IS NULL
+         AND (
+           is_default = 0
+           OR type <> 'cash'
+           OR is_savings_account = 1
+           OR opening_balance_minor > 0
+           OR opening_debt_minor > 0
+           OR credit_limit_minor IS NOT NULL
+           OR is_archived = 1
+         )`,
+    );
+    if ((customAccountCount?.cnt ?? 0) > 0) return true;
 
     const settings = await db.getFirstAsync<Pick<AppSettingsRow, 'opening_balance_minor'>>(
       'SELECT opening_balance_minor FROM app_settings WHERE id = 1 LIMIT 1',

@@ -1,6 +1,8 @@
 import type { CurrencyConfig } from '@/constants/currencies';
 
 import type {
+  Account,
+  AccountType,
   AppNotification,
   AppSettings,
   Budget,
@@ -24,12 +26,33 @@ import type {
   UserEntitlement,
 } from './models';
 
+export interface AccountRow {
+  id: string;
+  name: string;
+  type: AccountType;
+  is_savings_account: number | null;
+  currency_code: string;
+  opening_balance_minor: number;
+  opening_debt_minor: number;
+  credit_limit_minor: number | null;
+  icon: string | null;
+  color: string | null;
+  include_in_net_worth: number | null;
+  is_default: number | null;
+  is_archived: number | null;
+  sort_order: number | null;
+  deleted_at?: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
 export interface TransactionRow {
   id: string;
   type: TransactionType;
   title: string;
   amount_minor: number;
   currency_code: string | null;
+  account_id?: string | null;
   category_id: string | null;
   category_name_snapshot: string | null;
   payment_method_id: string | null;
@@ -187,12 +210,45 @@ export interface EntitlementCacheRow {
   updated_at: string | null;
 }
 
+export interface CreateAccountInput {
+  id?: string;
+  name: string;
+  type: AccountType;
+  isSavingsAccount?: boolean;
+  currencyCode: string;
+  openingBalanceMinor?: number;
+  openingDebtMinor?: number;
+  creditLimitMinor?: number | null;
+  icon?: string;
+  color?: string;
+  includeInNetWorth?: boolean;
+  isDefault?: boolean;
+  sortOrder?: number;
+}
+
+export interface UpdateAccountInput {
+  name?: string;
+  type?: AccountType;
+  isSavingsAccount?: boolean;
+  currencyCode?: string; // validated immutable in repository
+  openingBalanceMinor?: number;
+  openingDebtMinor?: number;
+  creditLimitMinor?: number | null;
+  icon?: string;
+  color?: string;
+  includeInNetWorth?: boolean;
+  isDefault?: boolean;
+  isArchived?: boolean;
+  sortOrder?: number;
+}
+
 export interface CreateTransactionInput {
   id?: string;
   type: TransactionType;
   title: string;
   amountMinor: number;
   currencyCode: string;
+  accountId?: string | null;
   categoryId: string | null;
   categoryNameSnapshot: string;
   paymentMethodId?: string | null;
@@ -207,6 +263,7 @@ export interface UpdateTransactionInput {
   title?: string;
   amountMinor?: number;
   currencyCode?: string;
+  accountId?: string | null;
   categoryId?: string | null;
   categoryNameSnapshot?: string;
   paymentMethodId?: string | null;
@@ -221,6 +278,7 @@ export interface TransactionFilters {
   search?: string;
   startDate?: string;
   endDate?: string;
+  accountId?: string;
   categoryId?: string;
   tagId?: string;
   tagIds?: string[];
@@ -327,6 +385,7 @@ export interface BackupPayload {
   exportedAt: string;
   appVersion: string;
   settings: AppSettings;
+  accounts?: Account[];
   categories: Category[];
   tags?: Tag[];
   paymentMethods?: PaymentMethodRecord[];
@@ -337,6 +396,8 @@ export interface BackupPayload {
 }
 
 export interface RestoreResult {
+  accountsInserted?: number;
+  accountsSkipped?: number;
   categoriesInserted: number;
   categoriesSkipped: number;
   tagsInserted: number;
@@ -347,6 +408,26 @@ export interface RestoreResult {
   budgetsSkipped: number;
   transactionsInserted: number;
   transactionsSkipped: number;
+}
+
+export interface IAccountRepository {
+  getAll(options?: { includeArchived?: boolean; currencyCode?: string }): Promise<Account[]>;
+  getById(id: string): Promise<Account | null>;
+  getDefaultByCurrency(currencyCode: string): Promise<Account | null>;
+  ensureDefaultForCurrency(
+    currencyCode: string,
+    options?: { initialBalanceMinor?: number; name?: string },
+  ): Promise<Account>;
+  setupOnboardingAccount(params: {
+    currencyCode: string;
+    openingBalanceMinor?: number;
+  }): Promise<Account>;
+  create(input: CreateAccountInput): Promise<Account>;
+  update(id: string, input: UpdateAccountInput): Promise<Account>;
+  setDefault(id: string): Promise<Account>;
+  archive(id: string, replacementDefaultAccountId?: string): Promise<Account>;
+  restore(id: string): Promise<Account>;
+  delete(id: string): Promise<void>;
 }
 
 export interface ITransactionRepository {

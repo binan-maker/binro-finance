@@ -1,5 +1,6 @@
 import type { SqlDatabaseAdapter } from '@/database/driver';
 
+import { SQLiteAccountRepository } from './accountRepository';
 import { SQLiteBackupRepository } from './backupRepository';
 import { SQLiteBudgetRepository } from './budgetRepository';
 import { SQLiteCategoryRepository } from './categoryRepository';
@@ -13,6 +14,7 @@ import { SQLiteTransactionRepository } from './transactionRepository';
 
 export function createRepositories(getDb: () => Promise<SqlDatabaseAdapter>) {
   return {
+    accounts: new SQLiteAccountRepository(getDb),
     transactions: new SQLiteTransactionRepository(getDb),
     categories: new SQLiteCategoryRepository(getDb),
     tags: new SQLiteTagRepository(getDb),
@@ -27,6 +29,7 @@ export function createRepositories(getDb: () => Promise<SqlDatabaseAdapter>) {
 }
 
 export {
+  SQLiteAccountRepository,
   SQLiteBackupRepository,
   SQLiteBudgetRepository,
   SQLiteCategoryRepository,

@@ -124,6 +124,7 @@ const remoteState: MockRemoteState = {
   tables: {
     profiles: [],
     user_settings: [],
+    accounts: [],
     categories: [],
     payment_methods: [],
     tags: [],
@@ -377,17 +378,55 @@ function createMockSupabaseClient() {
           const conflictKeys = getConflictKeys(table);
           const serverStamp = new Date().toISOString();
 
+          const nextRows = tableRows.map((row) => ({ ...row }));
           for (const item of items) {
-            const idx = tableRows.findIndex((existing) =>
+            if (table === 'accounts') {
+              if (item.type === 'credit_card' && item.is_default === true) {
+                return {
+                  data: null,
+                  error: {
+                    code: '23514',
+                    message:
+                      'new row for relation "accounts" violates check constraint "chk_accounts_no_credit_card_default"',
+                  },
+                };
+              }
+            }
+
+            const idx = nextRows.findIndex((existing) =>
               conflictKeys.every((k) => existing[k] === item[k]),
             );
-            const stored = { ...item, server_updated_at: serverStamp };
+            const stored: Record<string, unknown> = { ...item, server_updated_at: serverStamp };
             if (idx >= 0) {
-              tableRows[idx] = stored;
+              nextRows[idx] = stored;
             } else {
-              tableRows.push(stored);
+              nextRows.push(stored);
+            }
+
+            if (table === 'accounts' && stored.is_default === true && !stored.deleted_at) {
+              const cur = String(stored.currency_code ?? '').trim().toUpperCase();
+              const dup = nextRows.find(
+                (other) =>
+                  other.user_id === stored.user_id &&
+                  other.id !== stored.id &&
+                  other.is_default === true &&
+                  !other.deleted_at &&
+                  String(other.currency_code ?? '').trim().toUpperCase() === cur,
+              );
+              if (dup) {
+                return {
+                  data: null,
+                  error: {
+                    code: '23505',
+                    message:
+                      'duplicate key value violates unique constraint "idx_accounts_user_unique_default_currency"',
+                  },
+                };
+              }
             }
           }
+
+          remoteState.tables[table] = nextRows;
           return { data: items, error: null };
         },
         then: (
@@ -2310,25 +2349,31 @@ describe('Phase 8: V5 Sync, Auth, Media, Security, Privacy Analytics, Entitlemen
     });
     await useAppStore.getState().initializeApp();
 
-    // 1. Fresh install enters explicit opening balance
+    // 1. Fresh install enters explicit opening balance -> stored on default Cash account, not duplicated in settings
     await useAppStore.getState().completeOnboarding({
       currencyCode: 'INR',
       openingBalanceMinor: 25050,
     });
     let st = useAppStore.getState().settings;
+    let accts = useAppStore.getState().accounts;
     expect(st.onboardingCompleted).toBe(true);
     expect(st.currencyCode).toBe('INR');
-    expect(st.openingBalanceMinor).toBe(25050);
-    expect(st.openingBalanceCurrencyCode).toBe('INR');
+    expect(st.openingBalanceMinor).toBe(0);
+    const inrCash = accts.find((a) => a.currencyCode === 'INR' && a.isDefault);
+    expect(inrCash?.type).toBe('cash');
+    expect(inrCash?.openingBalanceMinor).toBe(25050);
 
-    // 2. Skipping or omitting openingBalanceMinor preserves existing balance & currency
+    // 2. Skipping or omitting openingBalanceMinor activates EUR default Cash account while preserving existing INR balance
     await useAppStore.getState().completeOnboarding({
       currencyCode: 'EUR',
     });
     st = useAppStore.getState().settings;
+    accts = useAppStore.getState().accounts;
     expect(st.currencyCode).toBe('EUR');
-    expect(st.openingBalanceMinor).toBe(25050);
-    expect(st.openingBalanceCurrencyCode).toBe('INR');
+    expect(st.openingBalanceMinor).toBe(0);
+    expect(accts.find((a) => a.currencyCode === 'INR')?.openingBalanceMinor).toBe(25050);
+    const eurCash = accts.find((a) => a.currencyCode === 'EUR' && a.isDefault);
+    expect(eurCash?.openingBalanceMinor).toBe(0);
   });
 
   test('Transactions inline sign-in reminder respects threshold (>= 6), placement after 5th tx, sign-in hiding, and dismissal persistence', async () => {
@@ -2442,6 +2487,257 @@ describe('Phase 8: V5 Sync, Auth, Media, Security, Privacy Analytics, Entitlemen
     await useAppStore.getState().clearAllLocalData();
     expect(useAppStore.getState().homeSignInReminderDismissed).toBe(false);
     expect(useAppStore.getState().transactionsSignInReminderDismissed).toBe(false);
+  });
+
+  test('Stage 1 Accounts: syncEngine pushes accounts before transactions, pulls accounts, isolates users, and deleteAccountAndData wipes accounts', async () => {
+    const prevUrl = process.env.EXPO_PUBLIC_SUPABASE_URL;
+    const prevKey = process.env.EXPO_PUBLIC_SUPABASE_PUBLISHABLE_KEY;
+    const prevGoogle = process.env.EXPO_PUBLIC_GOOGLE_WEB_CLIENT_ID;
+    process.env.EXPO_PUBLIC_SUPABASE_URL = 'https://abcxyz.supabase.co';
+    process.env.EXPO_PUBLIC_SUPABASE_PUBLISHABLE_KEY = 'sb_publishable_real_12345';
+    process.env.EXPO_PUBLIC_GOOGLE_WEB_CLIENT_ID = '123456-abc.apps.googleusercontent.com';
+
+    try {
+      useAppStore.setState({
+        isInitialized: false,
+        isLoading: false,
+        authUser: null,
+        authBusy: false,
+        accountSwitchConflict: null,
+      });
+      await useAppStore.getState().initializeApp();
+
+      // Create bank & credit card accounts locally and verify currency immutability in store
+      const bank = await useAppStore.getState().createAccount({
+        name: 'ICICI Savings',
+        type: 'bank',
+        isSavingsAccount: true,
+        currencyCode: 'INR',
+        openingBalanceMinor: 50000,
+      });
+      const card = await useAppStore.getState().createAccount({
+        name: 'Sapphiro',
+        type: 'credit_card',
+        currencyCode: 'INR',
+        openingDebtMinor: 12000,
+        creditLimitMinor: 400000,
+      });
+      let currencyUpdateThrew = false;
+      try {
+        await useAppStore.getState().updateAccount(bank.id, { currencyCode: 'USD' });
+      } catch {
+        currencyUpdateThrew = true;
+      }
+      expect(currencyUpdateThrew).toBe(true);
+
+      // Create transaction via V1 form path (no explicit accountId -> auto assigns default Cash INR account)
+      const tx = await useAppStore.getState().createTransaction({
+        type: 'expense',
+        title: 'Dinner',
+        amountMinor: 2500,
+        currencyCode: 'INR',
+        categoryId: 'cat-exp-food',
+        categoryNameSnapshot: 'Food & Drink',
+        paymentMethodId: 'pm-cash',
+        paymentMethod: 'Cash',
+        transactionDate: '2026-11-28',
+      });
+      expect(tx.accountId).toBe('acc-default-inr');
+
+      // Sign in as User A -> pushes accounts & transactions to remote
+      const validJwt = createUnsignedTestJwt({
+        sub: 'g-s1-a',
+        email: 'stage1a@example.com',
+      });
+      remoteState.signInWithIdTokenHandler = async () => {
+        const user = {
+          id: 'user-stage1-a',
+          email: 'stage1a@example.com',
+          created_at: '2026-01-01T00:00:00.000Z',
+          last_sign_in_at: '2026-11-28T00:00:00.000Z',
+          user_metadata: { full_name: 'Stage1 A' },
+        };
+        return {
+          data: { user, session: { access_token: 'tok-s1-a', user } },
+          error: null,
+        };
+      };
+      mockGoogleSignInBehavior = async () => ({
+        type: 'success',
+        data: {
+          idToken: validJwt,
+          user: { id: 'g-s1-a', email: 'stage1a@example.com', name: 'Stage1 A', photo: null },
+        },
+      });
+
+      const signInResult = await useAppStore.getState().signInWithGoogle();
+      expect(signInResult.status).toBe('success');
+      expect(remoteState.tables.accounts.some((r) => r.id === bank.id)).toBe(true);
+      expect(remoteState.tables.accounts.some((r) => r.id === card.id)).toBe(true);
+      const remoteTx = remoteState.tables.transactions.find((r) => r.id === tx.id);
+      expect(remoteTx?.account_id).toBe('acc-default-inr');
+
+      // Delete account via RLS fallback path -> verify remote accounts cleared & local accounts wiped
+      remoteState.simulateMissingDeleteRpc = true;
+      await useAppStore.getState().deleteAccountAndData();
+      expect(
+        remoteState.tables.accounts.filter((r) => r.user_id === 'user-stage1-a').length,
+      ).toBe(0);
+      expect(useAppStore.getState().accounts.length).toBe(1);
+      expect(useAppStore.getState().accounts[0].isDefault).toBe(true);
+    } finally {
+      process.env.EXPO_PUBLIC_SUPABASE_URL = prevUrl;
+      process.env.EXPO_PUBLIC_SUPABASE_PUBLISHABLE_KEY = prevKey;
+      process.env.EXPO_PUBLIC_GOOGLE_WEB_CLIENT_ID = prevGoogle;
+    }
+  });
+
+  test('Stage 1.2: syncEngine resolves concurrent multi-device default account 23505 conflicts in both remoteWins and localWins directions', async () => {
+    const prevUrl = process.env.EXPO_PUBLIC_SUPABASE_URL;
+    const prevKey = process.env.EXPO_PUBLIC_SUPABASE_PUBLISHABLE_KEY;
+    const prevGoogle = process.env.EXPO_PUBLIC_GOOGLE_WEB_CLIENT_ID;
+    process.env.EXPO_PUBLIC_SUPABASE_URL = 'https://abcxyz.supabase.co';
+    process.env.EXPO_PUBLIC_SUPABASE_PUBLISHABLE_KEY = 'sb_publishable_real_12345';
+    process.env.EXPO_PUBLIC_GOOGLE_WEB_CLIENT_ID = '123456-abc.apps.googleusercontent.com';
+
+    try {
+      useAppStore.setState({
+        isInitialized: false,
+        isLoading: false,
+        authUser: null,
+        authBusy: false,
+        accountSwitchConflict: null,
+      });
+      await useAppStore.getState().initializeApp();
+
+      // Case 1 (remoteWins): Device B already uploaded a NEWER default INR bank account
+      remoteState.tables.accounts.push({
+        user_id: 'user-conflict-1',
+        id: 'acc-remote-newer-default',
+        name: 'Device B Bank',
+        type: 'bank',
+        is_savings_account: false,
+        currency_code: 'INR',
+        opening_balance_minor: 25000,
+        opening_debt_minor: 0,
+        credit_limit_minor: null,
+        icon: null,
+        color: null,
+        include_in_net_worth: true,
+        is_default: true,
+        is_archived: false,
+        sort_order: 2,
+        deleted_at: null,
+        created_at: '2026-11-29T00:00:00.000Z',
+        updated_at: '2099-01-01T00:00:00.000Z',
+        server_updated_at: '2026-11-29T01:00:00.000Z',
+      });
+
+      const localCustomDefault = await useAppStore.getState().createAccount({
+        name: 'Device A Wallet',
+        type: 'wallet',
+        currencyCode: 'INR',
+        isDefault: true,
+      });
+
+      const validJwt = createUnsignedTestJwt({
+        sub: 'g-conflict-1',
+        email: 'conflict@example.com',
+      });
+      remoteState.signInWithIdTokenHandler = async () => {
+        const user = {
+          id: 'user-conflict-1',
+          email: 'conflict@example.com',
+          created_at: '2026-01-01T00:00:00.000Z',
+          last_sign_in_at: '2026-11-29T00:00:00.000Z',
+          user_metadata: { full_name: 'Conflict User' },
+        };
+        return {
+          data: { user, session: { access_token: 'tok-conflict-1', user } },
+          error: null,
+        };
+      };
+      mockGoogleSignInBehavior = async () => ({
+        type: 'success',
+        data: {
+          idToken: validJwt,
+          user: {
+            id: 'g-conflict-1',
+            email: 'conflict@example.com',
+            name: 'Conflict User',
+            photo: null,
+          },
+        },
+      });
+
+      const signInRes = await useAppStore.getState().signInWithGoogle();
+      expect(signInRes.status).toBe('success');
+
+      // Remote newer default wins and local device reflects exactly one INR default
+      const remoteDefaultsAfterCase1 = remoteState.tables.accounts.filter(
+        (r) => r.user_id === 'user-conflict-1' && r.is_default === true && !r.deleted_at,
+      );
+      expect(remoteDefaultsAfterCase1.length).toBe(1);
+      expect(remoteDefaultsAfterCase1[0].id).toBe('acc-remote-newer-default');
+
+      const localDefaultsAfterCase1 = useAppStore
+        .getState()
+        .accounts.filter((a) => a.currencyCode === 'INR' && a.isDefault);
+      expect(localDefaultsAfterCase1.length).toBe(1);
+      expect(localDefaultsAfterCase1[0].id).toBe('acc-remote-newer-default');
+      expect(
+        useAppStore.getState().accounts.find((a) => a.id === localCustomDefault.id)?.isDefault,
+      ).toBe(false);
+
+      // Case 2 (localWins): A remote USD default exists with an OLDER timestamp while Device A creates a newer USD default
+      remoteState.tables.accounts.push({
+        user_id: 'user-conflict-1',
+        id: 'acc-remote-older-usd',
+        name: 'Old USD Bank',
+        type: 'bank',
+        is_savings_account: false,
+        currency_code: 'USD',
+        opening_balance_minor: 10000,
+        opening_debt_minor: 0,
+        credit_limit_minor: null,
+        icon: null,
+        color: null,
+        include_in_net_worth: true,
+        is_default: true,
+        is_archived: false,
+        sort_order: 3,
+        deleted_at: null,
+        created_at: '2025-01-01T00:00:00.000Z',
+        updated_at: '2025-01-01T00:00:00.000Z',
+        server_updated_at: '2025-01-01T00:00:00.000Z',
+      });
+
+      const newerLocalUsdDefault = await useAppStore.getState().createAccount({
+        name: 'New Local USD Wallet',
+        type: 'wallet',
+        currencyCode: 'USD',
+        isDefault: true,
+      });
+      await useAppStore.getState().syncNow();
+
+      const remoteUsdDefaults = remoteState.tables.accounts.filter(
+        (r) =>
+          r.user_id === 'user-conflict-1' &&
+          r.currency_code === 'USD' &&
+          r.is_default === true &&
+          !r.deleted_at,
+      );
+      expect(remoteUsdDefaults.length).toBe(1);
+      expect(remoteUsdDefaults[0].id).toBe(newerLocalUsdDefault.id);
+      const demotedRemoteOldUsd = remoteState.tables.accounts.find(
+        (r) => r.id === 'acc-remote-older-usd',
+      );
+      expect(demotedRemoteOldUsd?.is_default).toBe(false);
+    } finally {
+      process.env.EXPO_PUBLIC_SUPABASE_URL = prevUrl;
+      process.env.EXPO_PUBLIC_SUPABASE_PUBLISHABLE_KEY = prevKey;
+      process.env.EXPO_PUBLIC_GOOGLE_WEB_CLIENT_ID = prevGoogle;
+    }
   });
 });
 

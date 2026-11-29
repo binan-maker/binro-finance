@@ -6,6 +6,7 @@ import { clearAllStoredImages } from '@/services/images/localImageStorage';
 import { getSupabaseClient } from '@/services/supabase/client';
 import type { SyncOutboxRow } from '@/types/database';
 import type {
+  AccountType,
   BudgetPeriod,
   CategoryType,
   DateFormatPreference,
@@ -54,6 +55,7 @@ export interface SyncRunResult {
 const ENTITY_PUSH_ORDER: readonly SyncEntityType[] = [
   'profile',
   'settings',
+  'account',
   'category',
   'payment_method',
   'tag',
@@ -65,6 +67,18 @@ const ENTITY_PUSH_ORDER: readonly SyncEntityType[] = [
 function computeNextRetryIso(retryCount: number): string {
   const delayMs = Math.min(BASE_BACKOFF_MS * Math.pow(2, retryCount), MAX_BACKOFF_MS);
   return new Date(Date.now() + delayMs).toISOString();
+}
+
+function isDefaultAccountUniqueConflictError(
+  error: { code?: string; message?: string } | null | undefined,
+): boolean {
+  if (!error) return false;
+  const msg = (error.message ?? '').toLowerCase();
+  return (
+    error.code === '23505' ||
+    msg.includes('idx_accounts_user_unique_default_currency') ||
+    msg.includes('unique_default_currency')
+  );
 }
 
 let inFlightSyncPromise: Promise<SyncRunResult> | null = null;
@@ -269,6 +283,118 @@ async function pushOutboxForUser(userId: string): Promise<number> {
             { onConflict: 'user_id' },
           );
           if (error) throw new Error(error.message);
+        } else if (entityType === 'account') {
+          const rows = group
+            .map((item) => snapshot.accountsById.get(item.entity_id))
+            .filter((acc): acc is NonNullable<typeof acc> => Boolean(acc))
+            .map((acc) => ({
+              user_id: userId,
+              id: acc.id,
+              name: acc.name,
+              type: acc.type,
+              is_savings_account: acc.type === 'credit_card' ? false : acc.isSavingsAccount,
+              currency_code: acc.currencyCode,
+              opening_balance_minor: acc.type === 'credit_card' ? 0 : acc.openingBalanceMinor,
+              opening_debt_minor: acc.type === 'credit_card' ? acc.openingDebtMinor : 0,
+              credit_limit_minor: acc.type === 'credit_card' ? acc.creditLimitMinor : null,
+              icon: acc.icon,
+              color: acc.color,
+              include_in_net_worth: acc.includeInNetWorth,
+              is_default: acc.type === 'credit_card' ? false : acc.isDefault,
+              is_archived: acc.isArchived,
+              sort_order: acc.sortOrder,
+              deleted_at: acc.deletedAt,
+              created_at: acc.createdAt,
+              updated_at: acc.updatedAt,
+            }));
+          // Push non-default / tombstoned accounts before defaults so partial unique index never collides
+          const nonDefaults = rows.filter((r) => !r.is_default || r.deleted_at !== null);
+          const defaults = rows.filter((r) => r.is_default && r.deleted_at === null);
+          if (nonDefaults.length > 0) {
+            const { error } = await supabase
+              .from('accounts')
+              .upsert(nonDefaults, { onConflict: 'user_id,id' });
+            if (error) throw new Error(error.message);
+          }
+          if (defaults.length > 0) {
+            const { error } = await supabase
+              .from('accounts')
+              .upsert(defaults, { onConflict: 'user_id,id' });
+            if (error) {
+              if (!isDefaultAccountUniqueConflictError(error)) {
+                throw new Error(error.message);
+              }
+              // Reconcile conflicting remote default(s) across devices so push/pull never deadlocks
+              const { data: remoteDefaultRows, error: remoteFetchErr } = await supabase
+                .from('accounts')
+                .select('*')
+                .eq('user_id', userId)
+                .eq('is_default', true);
+              if (remoteFetchErr) throw new Error(remoteFetchErr.message);
+
+              const activeRemoteDefaults = ((remoteDefaultRows ?? []) as RemoteAccountRow[]).filter(
+                (r) => !r.deleted_at,
+              );
+
+              for (const localDef of defaults) {
+                const cur = localDef.currency_code.trim().toUpperCase();
+                const remoteConflict = activeRemoteDefaults.find(
+                  (r) =>
+                    r.currency_code.trim().toUpperCase() === cur &&
+                    r.id !== localDef.id,
+                );
+
+                if (!remoteConflict) {
+                  const { error: singleErr } = await supabase
+                    .from('accounts')
+                    .upsert([localDef], { onConflict: 'user_id,id' });
+                  if (singleErr) throw new Error(singleErr.message);
+                  continue;
+                }
+
+                const localWins =
+                  remoteConflict.type === 'credit_card' ||
+                  localDef.updated_at > remoteConflict.updated_at;
+
+                if (localWins) {
+                  const { server_updated_at: _omit, ...remoteWithoutServerStamp } = remoteConflict;
+                  const { error: demoteErr } = await supabase
+                    .from('accounts')
+                    .upsert(
+                      [
+                        {
+                          ...remoteWithoutServerStamp,
+                          user_id: userId,
+                          is_default: false,
+                          updated_at: localDef.updated_at,
+                        },
+                      ],
+                      { onConflict: 'user_id,id' },
+                    );
+                  if (demoteErr) throw new Error(demoteErr.message);
+
+                  const { error: pushWinErr } = await supabase
+                    .from('accounts')
+                    .upsert([localDef], { onConflict: 'user_id,id' });
+                  if (pushWinErr) throw new Error(pushWinErr.message);
+                } else {
+                  const demotedLocal = {
+                    ...localDef,
+                    is_default: false,
+                  };
+                  const { error: pushDemotedErr } = await supabase
+                    .from('accounts')
+                    .upsert([demotedLocal], { onConflict: 'user_id,id' });
+                  if (pushDemotedErr) throw new Error(pushDemotedErr.message);
+
+                  await repositories.sync.demoteAccountDefaultFromSync(
+                    localDef.id,
+                    remoteConflict.updated_at,
+                  );
+                }
+              }
+            }
+          }
         } else if (entityType === 'category') {
           const rows = [];
           for (const item of group) {
@@ -392,6 +518,7 @@ async function pushOutboxForUser(userId: string): Promise<number> {
               title: tx.title,
               amount_minor: tx.amountMinor,
               currency_code: tx.currencyCode,
+              account_id: tx.accountId ?? null,
               category_id: tx.categoryId,
               category_name_snapshot: tx.categoryNameSnapshot,
               payment_method_id: tx.paymentMethodId,
@@ -475,6 +602,27 @@ interface RemoteSettingsRow {
   server_updated_at: string;
 }
 
+interface RemoteAccountRow {
+  id: string;
+  name: string;
+  type: AccountType;
+  is_savings_account: boolean;
+  currency_code: string;
+  opening_balance_minor: number;
+  opening_debt_minor: number;
+  credit_limit_minor: number | null;
+  icon: string | null;
+  color: string | null;
+  include_in_net_worth: boolean;
+  is_default: boolean;
+  is_archived: boolean;
+  sort_order: number | null;
+  deleted_at: string | null;
+  created_at: string;
+  updated_at: string;
+  server_updated_at: string;
+}
+
 interface RemoteCategoryRow {
   id: string;
   name: string;
@@ -536,6 +684,7 @@ interface RemoteTransactionRow {
   title: string;
   amount_minor: number;
   currency_code: string;
+  account_id?: string | null;
   category_id: string | null;
   category_name_snapshot: string | null;
   payment_method_id: string | null;
@@ -619,6 +768,7 @@ async function pullRemoteForUser(
 
   const nextCursors = { ...syncState.cursors };
   const bundle: RemoteSyncPullBundle = {
+    accounts: [],
     categories: [],
     paymentMethods: [],
     tags: [],
@@ -694,6 +844,37 @@ async function pullRemoteForUser(
     };
     nextCursors.user_settings = { serverUpdatedAt: settingsRow.server_updated_at, id: userId };
   }
+
+  // 2b. accounts (must precede transactions for FK integrity)
+  const accountPull = await fetchKeysetIdPages<RemoteAccountRow>(
+    'accounts',
+    userId,
+    nextCursors.accounts,
+  );
+  bundle.accounts = accountPull.rows.map((row) => ({
+    id: row.id,
+    name: row.name,
+    type: row.type,
+    isSavingsAccount: Boolean(row.is_savings_account),
+    currencyCode: row.currency_code,
+    openingBalanceMinor: Number(row.opening_balance_minor ?? 0),
+    openingDebtMinor: Number(row.opening_debt_minor ?? 0),
+    creditLimitMinor:
+      row.credit_limit_minor !== null && row.credit_limit_minor !== undefined
+        ? Number(row.credit_limit_minor)
+        : null,
+    icon: row.icon ?? 'wallet',
+    color: row.color ?? '#10B981',
+    includeInNetWorth: row.include_in_net_worth !== false,
+    isDefault: Boolean(row.is_default),
+    isArchived: Boolean(row.is_archived),
+    sortOrder: Number(row.sort_order ?? 0),
+    deletedAt: row.deleted_at,
+    createdAt: row.created_at,
+    updatedAt: row.updated_at,
+  }));
+  if (accountPull.nextCursor) nextCursors.accounts = accountPull.nextCursor;
+  pulledCount += accountPull.rows.length;
 
   // 3. categories
   const catPull = await fetchKeysetIdPages<RemoteCategoryRow>(
@@ -808,6 +989,7 @@ async function pullRemoteForUser(
     title: row.title,
     amountMinor: Number(row.amount_minor),
     currencyCode: row.currency_code,
+    accountId: row.account_id ?? null,
     categoryId: row.category_id,
     categoryNameSnapshot: row.category_name_snapshot ?? 'Category',
     paymentMethodId: row.payment_method_id,

@@ -9,6 +9,7 @@ const USER_OWNED_TABLES_DELETE_ORDER = [
   'transaction_tags',
   'budgets',
   'transactions',
+  'accounts',
   'tags',
   'categories',
   'payment_methods',
@@ -23,6 +24,16 @@ function isMissingRpcFunctionError(message: string): boolean {
     lower.includes('function public.delete_own_account') ||
     lower.includes('does not exist') ||
     lower.includes('pgrst202')
+  );
+}
+
+function isMissingOptionalAccountsTableError(table: string, message: string): boolean {
+  if (table !== 'accounts') return false;
+  const lower = message.toLowerCase();
+  return (
+    lower.includes('does not exist') ||
+    lower.includes('could not find the table') ||
+    lower.includes('pgrst205')
   );
 }
 
@@ -76,7 +87,7 @@ async function deleteUserRowsViaRlsFallback(userId: string): Promise<void> {
       continue;
     }
     const { error } = await query.delete().eq('user_id', userId);
-    if (error) {
+    if (error && !isMissingOptionalAccountsTableError(table, error.message ?? '')) {
       throw new Error(error.message || `Failed to delete remote ${table}.`);
     }
   }

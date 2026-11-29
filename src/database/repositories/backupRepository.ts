@@ -1,3 +1,4 @@
+import { DEFAULT_CURRENCY_CODE, isValidIsoCurrencyCode } from '@/constants/currencies';
 import type { SqlDatabaseAdapter } from '@/database/driver';
 import { seedDefaultSettings } from '@/database/migrations/001_initial';
 import {
@@ -5,8 +6,10 @@ import {
   seedDefaultPaymentMethods,
   seedV2DefaultCategoriesSafely,
 } from '@/database/migrations/002_v2_redesign';
+import { ensureDefaultCashAccountRow } from '@/database/migrations/006_v6_accounts';
 import { isLocalRelativeImagePath } from '@/services/images/mediaPathUtils';
 import type {
+  AccountRow,
   BackupPayload,
   BudgetRow,
   CategoryRow,
@@ -21,6 +24,7 @@ import type {
 } from '@/types/database';
 
 import {
+  mapAccountRow,
   mapBudgetRow,
   mapCategoryRow,
   mapNotificationRow,
@@ -43,6 +47,9 @@ export class SQLiteBackupRepository implements IBackupRepository {
   async exportAll(appVersion: string): Promise<BackupPayload> {
     const db = await this.getDb();
     const settings = await this.settingsRepo.get();
+    const accountRows = await db.getAllAsync<AccountRow>(
+      'SELECT * FROM accounts WHERE deleted_at IS NULL ORDER BY is_archived ASC, is_default DESC, sort_order ASC, created_at ASC',
+    );
     const categoryRows = await db.getAllAsync<CategoryRow>(
       'SELECT * FROM categories WHERE deleted_at IS NULL',
     );
@@ -73,10 +80,11 @@ export class SQLiteBackupRepository implements IBackupRepository {
     }
 
     return {
-      schemaVersion: 5,
+      schemaVersion: 6,
       exportedAt: new Date().toISOString(),
       appVersion,
       settings,
+      accounts: accountRows.map(mapAccountRow),
       categories: categoryRows.map(mapCategoryRow),
       tags: tagRows.map(mapTagRow),
       paymentMethods: pmRows.map(mapPaymentMethodRow),
@@ -94,6 +102,8 @@ export class SQLiteBackupRepository implements IBackupRepository {
   ): Promise<RestoreResult> {
     const db = await this.getDb();
     const result: RestoreResult = {
+      accountsInserted: 0,
+      accountsSkipped: 0,
       categoriesInserted: 0,
       categoriesSkipped: 0,
       tagsInserted: 0,
@@ -124,6 +134,7 @@ export class SQLiteBackupRepository implements IBackupRepository {
         await db.runAsync('DELETE FROM tags');
         await db.runAsync('DELETE FROM payment_methods');
         await db.runAsync('DELETE FROM categories');
+        await db.runAsync('DELETE FROM accounts');
         await db.runAsync('DELETE FROM notifications');
         await db.runAsync('DELETE FROM app_settings');
 
@@ -402,6 +413,187 @@ export class SQLiteBackupRepository implements IBackupRepository {
         }
       }
 
+      // 3b. Accounts (V6 payloads) + Legacy V1..V5 default Cash reconstruction
+      const existingAccRows = await db.getAllAsync<
+        Pick<AccountRow, 'id' | 'name' | 'currency_code' | 'is_default'>
+      >('SELECT id, name, currency_code, is_default FROM accounts WHERE deleted_at IS NULL');
+      const existingAccountIds = new Set<string>();
+      const existingAccountCurrency = new Map<string, string>();
+      const accountByNameCurrency = new Map<string, string>();
+      const defaultCurrencySet = new Set<string>();
+
+      for (const row of existingAccRows) {
+        const cur = row.currency_code.trim().toUpperCase();
+        existingAccountIds.add(row.id);
+        existingAccountCurrency.set(row.id, cur);
+        accountByNameCurrency.set(`${cur}:${row.name.trim().toLowerCase()}`, row.id);
+        if (row.is_default === 1) {
+          defaultCurrencySet.add(cur);
+        }
+      }
+
+      const accountIdMap = new Map<string, string>();
+      const orderedAccounts = [...(payload.accounts ?? [])].sort((a, b) => {
+        if (a.isArchived !== b.isArchived) return a.isArchived ? 1 : -1;
+        if (a.isDefault !== b.isDefault) return a.isDefault ? -1 : 1;
+        return a.sortOrder - b.sortOrder;
+      });
+
+      for (const acc of orderedAccounts) {
+        const accCurrency = acc.currencyCode.trim().toUpperCase();
+        const trimmedName = acc.name.trim();
+        const nameKey = `${accCurrency}:${trimmedName.toLowerCase()}`;
+
+        if (existingAccountIds.has(acc.id)) {
+          accountIdMap.set(acc.id, acc.id);
+          result.accountsSkipped = (result.accountsSkipped ?? 0) + 1;
+          continue;
+        }
+        const matched = accountByNameCurrency.get(nameKey);
+        if (matched) {
+          accountIdMap.set(acc.id, matched);
+          result.accountsSkipped = (result.accountsSkipped ?? 0) + 1;
+          continue;
+        }
+
+        const safeSavings = acc.type === 'credit_card' ? false : Boolean(acc.isSavingsAccount);
+        const safeOpeningBalance = acc.type === 'credit_card' ? 0 : acc.openingBalanceMinor;
+        const safeOpeningDebt = acc.type === 'credit_card' ? acc.openingDebtMinor : 0;
+        const safeCreditLimit = acc.type === 'credit_card' ? acc.creditLimitMinor : null;
+        const eligibleForDefault = acc.type !== 'credit_card' && !acc.isArchived;
+        const shouldBeDefault =
+          eligibleForDefault &&
+          !defaultCurrencySet.has(accCurrency) &&
+          (acc.isDefault ||
+            orderedAccounts.every(
+              (other) =>
+                other.currencyCode.trim().toUpperCase() !== accCurrency ||
+                other.type === 'credit_card' ||
+                other.isArchived ||
+                !other.isDefault,
+            ));
+
+        const res = await db.runAsync(
+          `INSERT INTO accounts (
+            id, name, type, is_savings_account, currency_code,
+            opening_balance_minor, opening_debt_minor, credit_limit_minor,
+            icon, color, include_in_net_worth, is_default, is_archived, sort_order,
+            deleted_at, created_at, updated_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?)
+          ON CONFLICT(id) DO UPDATE SET
+            name = excluded.name,
+            type = excluded.type,
+            is_savings_account = excluded.is_savings_account,
+            currency_code = excluded.currency_code,
+            opening_balance_minor = excluded.opening_balance_minor,
+            opening_debt_minor = excluded.opening_debt_minor,
+            credit_limit_minor = excluded.credit_limit_minor,
+            icon = excluded.icon,
+            color = excluded.color,
+            include_in_net_worth = excluded.include_in_net_worth,
+            is_default = excluded.is_default,
+            is_archived = excluded.is_archived,
+            sort_order = excluded.sort_order,
+            deleted_at = NULL,
+            updated_at = excluded.updated_at
+          WHERE accounts.deleted_at IS NOT NULL`,
+          acc.id,
+          trimmedName,
+          acc.type,
+          safeSavings ? 1 : 0,
+          accCurrency,
+          safeOpeningBalance,
+          safeOpeningDebt,
+          safeCreditLimit,
+          acc.icon,
+          acc.color,
+          acc.includeInNetWorth ? 1 : 0,
+          shouldBeDefault ? 1 : 0,
+          acc.isArchived ? 1 : 0,
+          acc.sortOrder ?? 0,
+          acc.createdAt,
+          acc.updatedAt,
+        );
+        if (res.changes > 0) {
+          existingAccountIds.add(acc.id);
+          existingAccountCurrency.set(acc.id, accCurrency);
+          accountByNameCurrency.set(nameKey, acc.id);
+          accountIdMap.set(acc.id, acc.id);
+          if (shouldBeDefault) {
+            defaultCurrencySet.add(accCurrency);
+          }
+          result.accountsInserted = (result.accountsInserted ?? 0) + 1;
+        } else {
+          result.accountsSkipped = (result.accountsSkipped ?? 0) + 1;
+        }
+      }
+
+      // Ensure default Cash accounts exist for all backup currencies (and convert legacy V1-V5 opening balance)
+      const isLegacyBackup = !payload.accounts || payload.accounts.length === 0;
+      const legacyOpeningMinor =
+        isLegacyBackup &&
+        Number.isSafeInteger(payload.settings.openingBalanceMinor) &&
+        payload.settings.openingBalanceMinor > 0
+          ? payload.settings.openingBalanceMinor
+          : 0;
+
+      const currenciesNeedingDefault = new Set<string>([
+        backupDefaultCurrency,
+        backupOpeningCurrency,
+      ]);
+      for (const tx of payload.transactions) {
+        const cur = (tx.currencyCode ?? backupDefaultCurrency).trim().toUpperCase();
+        if (isValidIsoCurrencyCode(cur)) {
+          currenciesNeedingDefault.add(cur);
+        }
+      }
+
+      for (const cur of currenciesNeedingDefault) {
+        if (!defaultCurrencySet.has(cur)) {
+          const createdId = await ensureDefaultCashAccountRow(db, {
+            currencyCode: cur,
+            primaryCurrencyCode: backupDefaultCurrency,
+            openingBalanceMinor: cur === backupOpeningCurrency ? legacyOpeningMinor : 0,
+            now,
+          });
+          existingAccountIds.add(createdId);
+          existingAccountCurrency.set(createdId, cur);
+          defaultCurrencySet.add(cur);
+        }
+      }
+
+      // In merge mode, apply legacy V1-V5 opening balance once if the existing default
+      // liquid account in that currency currently has 0 opening balance (prevents loss AND double-counting).
+      if (mode === 'merge' && isLegacyBackup && legacyOpeningMinor > 0) {
+        const existingDefaultForOpening = await db.getFirstAsync<
+          Pick<AccountRow, 'id' | 'opening_balance_minor'>
+        >(
+          `SELECT id, opening_balance_minor FROM accounts
+           WHERE UPPER(currency_code) = UPPER(?)
+             AND type != 'credit_card'
+             AND is_default = 1
+             AND is_archived = 0
+             AND deleted_at IS NULL
+           LIMIT 1`,
+          backupOpeningCurrency,
+        );
+        if (existingDefaultForOpening && existingDefaultForOpening.opening_balance_minor === 0) {
+          await db.runAsync(
+            'UPDATE accounts SET opening_balance_minor = ?, updated_at = ? WHERE id = ?',
+            legacyOpeningMinor,
+            now,
+            existingDefaultForOpening.id,
+          );
+        }
+      }
+
+      if (mode === 'replace' && legacyOpeningMinor > 0) {
+        await db.runAsync(
+          'UPDATE app_settings SET opening_balance_minor = 0, updated_at = ? WHERE id = 1',
+          now,
+        );
+      }
+
       // 4. Budgets
       for (const b of payload.budgets) {
         let resolvedCategoryId: string | null = null;
@@ -517,16 +709,38 @@ export class SQLiteBackupRepository implements IBackupRepository {
 
         const txCurrency = (tx.currencyCode ?? backupDefaultCurrency).trim().toUpperCase();
 
+        let resolvedAccountId: string | null = null;
+        if (tx.accountId) {
+          const mappedAcc = accountIdMap.get(tx.accountId) ?? tx.accountId;
+          if (
+            existingAccountIds.has(mappedAcc) &&
+            existingAccountCurrency.get(mappedAcc) === txCurrency
+          ) {
+            resolvedAccountId = mappedAcc;
+          }
+        }
+        if (!resolvedAccountId) {
+          resolvedAccountId = await ensureDefaultCashAccountRow(db, {
+            currencyCode: txCurrency,
+            primaryCurrencyCode: backupDefaultCurrency,
+            now,
+          });
+          existingAccountIds.add(resolvedAccountId);
+          existingAccountCurrency.set(resolvedAccountId, txCurrency);
+          defaultCurrencySet.add(txCurrency);
+        }
+
         const res = await db.runAsync(
           `INSERT INTO transactions (
-            id, type, title, amount_minor, currency_code, category_id, category_name_snapshot,
+            id, type, title, amount_minor, currency_code, account_id, category_id, category_name_snapshot,
             payment_method_id, payment_method, transaction_date, note, deleted_at, created_at, updated_at
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?)
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?)
           ON CONFLICT(id) DO UPDATE SET
             type = excluded.type,
             title = excluded.title,
             amount_minor = excluded.amount_minor,
             currency_code = excluded.currency_code,
+            account_id = excluded.account_id,
             category_id = excluded.category_id,
             category_name_snapshot = excluded.category_name_snapshot,
             payment_method_id = excluded.payment_method_id,
@@ -541,6 +755,7 @@ export class SQLiteBackupRepository implements IBackupRepository {
           tx.title.trim(),
           tx.amountMinor,
           txCurrency,
+          resolvedAccountId,
           resolvedCategoryId,
           tx.categoryNameSnapshot,
           resolvedPmId,
@@ -611,6 +826,7 @@ export class SQLiteBackupRepository implements IBackupRepository {
       await db.runAsync('DELETE FROM tags');
       await db.runAsync('DELETE FROM payment_methods');
       await db.runAsync('DELETE FROM categories');
+      await db.runAsync('DELETE FROM accounts');
       await db.runAsync('DELETE FROM notifications');
       await db.runAsync('DELETE FROM app_settings');
       await db.runAsync(
@@ -626,6 +842,10 @@ export class SQLiteBackupRepository implements IBackupRepository {
       await seedDefaultPaymentMethods(db);
       await seedDefaultCurrencies(db);
       await seedV2DefaultCategoriesSafely(db);
+      await ensureDefaultCashAccountRow(db, {
+        currencyCode: DEFAULT_CURRENCY_CODE,
+        primaryCurrencyCode: DEFAULT_CURRENCY_CODE,
+      });
     });
   }
 }

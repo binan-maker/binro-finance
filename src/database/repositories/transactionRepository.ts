@@ -1,6 +1,8 @@
 import { DEFAULT_CURRENCY_CODE, isValidIsoCurrencyCode } from '@/constants/currencies';
 import type { SqlBindValue, SqlDatabaseAdapter } from '@/database/driver';
+import { ensureDefaultCashAccountRow } from '@/database/migrations/006_v6_accounts';
 import type {
+  AccountRow,
   CreateTransactionInput,
   ITransactionRepository,
   TransactionFilters,
@@ -22,6 +24,76 @@ export class SQLiteTransactionRepository implements ITransactionRepository {
       'SELECT currency_code FROM app_settings WHERE id = 1 LIMIT 1',
     );
     return row?.currency_code?.trim().toUpperCase() || DEFAULT_CURRENCY_CODE;
+  }
+
+  private async resolveTransactionAccountId(
+    db: SqlDatabaseAdapter,
+    params: {
+      currencyCode: string;
+      requestedAccountId?: string | null;
+      existingAccountId?: string | null;
+      fallbackCurrency: string;
+      now: string;
+    },
+  ): Promise<string> {
+    if (params.requestedAccountId) {
+      const acc = await db.getFirstAsync<Pick<AccountRow, 'id' | 'currency_code' | 'is_archived'>>(
+        'SELECT id, currency_code, is_archived FROM accounts WHERE id = ? AND deleted_at IS NULL LIMIT 1',
+        params.requestedAccountId,
+      );
+      if (!acc) {
+        throw new Error('Selected account was not found.');
+      }
+      if (acc.is_archived === 1 && params.requestedAccountId !== params.existingAccountId) {
+        throw new Error('Cannot assign a transaction to an archived account.');
+      }
+      if (acc.currency_code.trim().toUpperCase() !== params.currencyCode) {
+        throw new Error('Transaction currency must match the selected account currency.');
+      }
+      return acc.id;
+    }
+
+    const defaultAcc = await db.getFirstAsync<Pick<AccountRow, 'id'>>(
+      `SELECT id FROM accounts
+       WHERE UPPER(currency_code) = UPPER(?)
+         AND type != 'credit_card'
+         AND is_default = 1
+         AND is_archived = 0
+         AND deleted_at IS NULL
+       LIMIT 1`,
+      params.currencyCode,
+    );
+    if (defaultAcc) {
+      return defaultAcc.id;
+    }
+
+    const activeAcc = await db.getFirstAsync<Pick<AccountRow, 'id'>>(
+      `SELECT id FROM accounts
+       WHERE UPPER(currency_code) = UPPER(?)
+         AND type != 'credit_card'
+         AND is_archived = 0
+         AND deleted_at IS NULL
+       ORDER BY is_savings_account ASC, sort_order ASC, created_at ASC
+       LIMIT 1`,
+      params.currencyCode,
+    );
+    if (activeAcc) {
+      return activeAcc.id;
+    }
+
+    const createdId = await ensureDefaultCashAccountRow(db, {
+      currencyCode: params.currencyCode,
+      primaryCurrencyCode: params.fallbackCurrency,
+      openingBalanceMinor: 0,
+      now: params.now,
+    });
+    await enqueueOutboxChangeIfLinked(db, {
+      entityType: 'account',
+      entityId: createdId,
+      operation: 'upsert',
+      localUpdatedAt: params.now,
+    });
+    return createdId;
   }
 
   private async attachTags(
@@ -113,6 +185,11 @@ export class SQLiteTransactionRepository implements ITransactionRepository {
     if (filters?.type && filters.type !== 'all') {
       conditions.push('type = ?');
       params.push(filters.type);
+    }
+
+    if (filters?.accountId) {
+      conditions.push('account_id = ?');
+      params.push(filters.accountId);
     }
 
     if (filters?.categoryId) {
@@ -246,18 +323,27 @@ export class SQLiteTransactionRepository implements ITransactionRepository {
     const db = await this.getDb();
     const id = input.id ?? generateUUID();
     const now = new Date().toISOString();
+    const fallbackCurrency = await this.getFallbackCurrency(db);
 
     await db.withTransactionAsync(async () => {
+      const resolvedAccountId = await this.resolveTransactionAccountId(db, {
+        currencyCode: normalizedCurrency,
+        requestedAccountId: input.accountId ?? null,
+        fallbackCurrency,
+        now,
+      });
+
       await db.runAsync(
         `INSERT INTO transactions (
-          id, type, title, amount_minor, currency_code, category_id, category_name_snapshot,
+          id, type, title, amount_minor, currency_code, account_id, category_id, category_name_snapshot,
           payment_method_id, payment_method, transaction_date, note, deleted_at, created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?)`,
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?)`,
         id,
         input.type,
         trimmedTitle,
         input.amountMinor,
         normalizedCurrency,
+        resolvedAccountId,
         input.categoryId,
         input.categoryNameSnapshot,
         input.paymentMethodId ?? null,
@@ -312,14 +398,50 @@ export class SQLiteTransactionRepository implements ITransactionRepository {
 
     const db = await this.getDb();
     const now = new Date().toISOString();
+    const fallbackCurrency = await this.getFallbackCurrency(db);
 
     await db.withTransactionAsync(async () => {
+      let nextAccountId: string | null = existing.accountId ?? null;
+
+      if (input.accountId !== undefined) {
+        nextAccountId = await this.resolveTransactionAccountId(db, {
+          currencyCode: nextCurrency,
+          requestedAccountId: input.accountId,
+          existingAccountId: existing.accountId ?? null,
+          fallbackCurrency,
+          now,
+        });
+      } else if (nextAccountId) {
+        const existingAcc = await db.getFirstAsync<Pick<AccountRow, 'id' | 'currency_code'>>(
+          'SELECT id, currency_code FROM accounts WHERE id = ? AND deleted_at IS NULL LIMIT 1',
+          nextAccountId,
+        );
+        if (!existingAcc || existingAcc.currency_code.trim().toUpperCase() !== nextCurrency) {
+          nextAccountId = await this.resolveTransactionAccountId(db, {
+            currencyCode: nextCurrency,
+            requestedAccountId: null,
+            existingAccountId: existing.accountId ?? null,
+            fallbackCurrency,
+            now,
+          });
+        }
+      } else {
+        nextAccountId = await this.resolveTransactionAccountId(db, {
+          currencyCode: nextCurrency,
+          requestedAccountId: null,
+          existingAccountId: null,
+          fallbackCurrency,
+          now,
+        });
+      }
+
       await db.runAsync(
         `UPDATE transactions
          SET type = ?,
              title = ?,
              amount_minor = ?,
              currency_code = ?,
+             account_id = ?,
              category_id = ?,
              category_name_snapshot = ?,
              payment_method_id = ?,
@@ -332,6 +454,7 @@ export class SQLiteTransactionRepository implements ITransactionRepository {
         nextTitle,
         nextAmount,
         nextCurrency,
+        nextAccountId,
         input.categoryId !== undefined ? input.categoryId : existing.categoryId,
         input.categoryNameSnapshot ?? existing.categoryNameSnapshot,
         input.paymentMethodId !== undefined ? input.paymentMethodId : existing.paymentMethodId,

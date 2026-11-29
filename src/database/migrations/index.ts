@@ -9,6 +9,8 @@ import {
 import { v3ProfileTagsMigration } from './003_v3_profile_tags_archive';
 import { v4BudgetsImagesMigration } from './004_v4_budgets_images';
 import { v5PmImagesSyncProfileMigration } from './005_v5_pm_images_sync_profile';
+import { v6AccountsMigration } from './006_v6_accounts';
+import { v6_1AccountGuardsMigration } from './007_v6_1_account_guards';
 import type { DatabaseMigration } from './types';
 
 export const MIGRATIONS: readonly DatabaseMigration[] = [
@@ -17,6 +19,8 @@ export const MIGRATIONS: readonly DatabaseMigration[] = [
   v3ProfileTagsMigration,
   v4BudgetsImagesMigration,
   v5PmImagesSyncProfileMigration,
+  v6AccountsMigration,
+  v6_1AccountGuardsMigration,
 ];
 
 interface UserVersionRow {

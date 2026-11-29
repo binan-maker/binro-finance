@@ -17,16 +17,19 @@ export default function CurrencyScreen() {
   const isDraftMode = mode === 'draft';
   const isOnboardingMode = mode === 'onboarding';
   const isOpeningBalanceMode = mode === 'openingBalance';
+  const isAccountMode = mode === 'account';
 
   const currencies = useAppStore((s) => s.currencies);
   const settings = useAppStore((s) => s.settings);
   const transactionDraft = useAppStore((s) => s.transactionDraft);
   const onboardingCurrencyCode = useAppStore((s) => s.onboardingCurrencyCode);
   const openingBalanceDraft = useAppStore((s) => s.openingBalanceDraft);
+  const accountDraftCurrency = useAppStore((s) => s.accountDraftCurrency);
   const updateSettings = useAppStore((s) => s.updateSettings);
   const patchTransactionDraft = useAppStore((s) => s.patchTransactionDraft);
   const setOnboardingCurrencyCode = useAppStore((s) => s.setOnboardingCurrencyCode);
   const setOpeningBalanceDraft = useAppStore((s) => s.setOpeningBalanceDraft);
+  const setAccountDraftCurrency = useAppStore((s) => s.setAccountDraftCurrency);
 
   const [search, setSearch] = useState('');
   const [savingCode, setSavingCode] = useState<string | null>(null);
@@ -35,11 +38,13 @@ export default function CurrencyScreen() {
   const selectedCode = (
     isDraftMode && transactionDraft?.currencyCode
       ? transactionDraft.currencyCode
-      : isOnboardingMode && onboardingCurrencyCode
-        ? onboardingCurrencyCode
-        : isOpeningBalanceMode && openingBalanceDraft?.currencyCode
-          ? openingBalanceDraft.currencyCode
-          : settings.currencyCode
+      : isAccountMode && accountDraftCurrency
+        ? accountDraftCurrency
+        : isOnboardingMode && onboardingCurrencyCode
+          ? onboardingCurrencyCode
+          : isOpeningBalanceMode && openingBalanceDraft?.currencyCode
+            ? openingBalanceDraft.currencyCode
+            : settings.currencyCode
   ).toUpperCase();
 
   const filtered = useMemo(() => {
@@ -73,6 +78,14 @@ export default function CurrencyScreen() {
 
     if (isDraftMode) {
       patchTransactionDraft({ currencyCode: currency.code });
+      if (router.canGoBack()) {
+        router.back();
+      }
+      return;
+    }
+
+    if (isAccountMode) {
+      setAccountDraftCurrency(currency.code);
       if (router.canGoBack()) {
         router.back();
       }
@@ -117,8 +130,11 @@ export default function CurrencyScreen() {
     }
   };
 
-  const screenTitle =
-    isDraftMode || isOpeningBalanceMode ? 'Select Currency' : 'Default Currency';
+  const screenTitle = isAccountMode
+    ? 'Account Currency'
+    : isDraftMode || isOpeningBalanceMode
+      ? 'Select Currency'
+      : 'Default Currency';
 
   return (
     <AppScreen scrollable={false} edges={['top', 'bottom', 'left', 'right']}>

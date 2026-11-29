@@ -133,6 +133,17 @@ export function validatePaymentMethodName(name: string): ValidationResult<string
   return { valid: true, value: trimmed };
 }
 
+export function validateAccountName(name: string): ValidationResult<string> {
+  const trimmed = name.trim();
+  if (!trimmed) {
+    return { valid: false, error: 'Account name is required.' };
+  }
+  if (trimmed.length > 40) {
+    return { valid: false, error: 'Account name must be 40 characters or fewer.' };
+  }
+  return { valid: true, value: trimmed };
+}
+
 const VALID_THEMES = ['system', 'light', 'dark'] as const;
 const VALID_DATE_FORMATS = ['YYYY-MM-DD', 'DD/MM/YYYY', 'MM/DD/YYYY', 'DD MMM YYYY'] as const;
 const VALID_GENDERS: readonly GenderOption[] = [
@@ -177,7 +188,8 @@ export function validateBackupPayload(raw: unknown): ValidationResult<BackupPayl
       candidate.schemaVersion !== 2 &&
       candidate.schemaVersion !== 3 &&
       candidate.schemaVersion !== 4 &&
-      candidate.schemaVersion !== 5)
+      candidate.schemaVersion !== 5 &&
+      candidate.schemaVersion !== 6)
   ) {
     return { valid: false, error: 'Unsupported or missing backup schema version.' };
   }
@@ -242,6 +254,65 @@ export function validateBackupPayload(raw: unknown): ValidationResult<BackupPayl
 
   if (candidate.paymentMethods !== undefined && !Array.isArray(candidate.paymentMethods)) {
     return { valid: false, error: 'Backup payment methods must be a list.' };
+  }
+
+  if (candidate.accounts !== undefined && !Array.isArray(candidate.accounts)) {
+    return { valid: false, error: 'Backup accounts must be a list.' };
+  }
+
+  if (Array.isArray(candidate.accounts)) {
+    const seenDefaultCurrencies = new Set<string>();
+    for (const acc of candidate.accounts) {
+      const rec = acc as Record<string, unknown>;
+      const validType =
+        rec?.type === 'cash' ||
+        rec?.type === 'bank' ||
+        rec?.type === 'wallet' ||
+        rec?.type === 'credit_card';
+      const accCurrency =
+        typeof rec?.currencyCode === 'string' ? rec.currencyCode.trim().toUpperCase() : '';
+      if (
+        !acc ||
+        typeof acc !== 'object' ||
+        !isNonEmptyString(rec.id) ||
+        !isNonEmptyString(rec.name) ||
+        !validType ||
+        typeof rec.isSavingsAccount !== 'boolean' ||
+        !isValidIsoCurrencyCode(accCurrency) ||
+        typeof rec.openingBalanceMinor !== 'number' ||
+        !Number.isSafeInteger(rec.openingBalanceMinor) ||
+        rec.openingBalanceMinor < 0 ||
+        typeof rec.openingDebtMinor !== 'number' ||
+        !Number.isSafeInteger(rec.openingDebtMinor) ||
+        rec.openingDebtMinor < 0 ||
+        (rec.creditLimitMinor !== null &&
+          rec.creditLimitMinor !== undefined &&
+          (typeof rec.creditLimitMinor !== 'number' ||
+            !Number.isSafeInteger(rec.creditLimitMinor) ||
+            rec.creditLimitMinor <= 0)) ||
+        typeof rec.isDefault !== 'boolean' ||
+        typeof rec.isArchived !== 'boolean' ||
+        !isNonEmptyString(rec.createdAt) ||
+        !isNonEmptyString(rec.updatedAt) ||
+        (rec.type === 'credit_card' &&
+          (rec.isSavingsAccount || rec.openingBalanceMinor !== 0 || rec.isDefault)) ||
+        (rec.isArchived && rec.isDefault) ||
+        (rec.type !== 'credit_card' &&
+          (rec.openingDebtMinor !== 0 ||
+            (rec.creditLimitMinor !== null && rec.creditLimitMinor !== undefined)))
+      ) {
+        return { valid: false, error: 'Backup contains an invalid account record.' };
+      }
+      if (rec.isDefault) {
+        if (seenDefaultCurrencies.has(accCurrency)) {
+          return {
+            valid: false,
+            error: `Backup contains multiple default accounts for ${accCurrency}.`,
+          };
+        }
+        seenDefaultCurrencies.add(accCurrency);
+      }
+    }
   }
 
   for (const cat of candidate.categories) {

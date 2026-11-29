@@ -1,4 +1,4 @@
-import type { Budget } from './models';
+import type { Account, Budget } from './models';
 
 export type ReportPeriod = 'daily' | 'weekly' | 'monthly' | 'yearly' | 'custom';
 export type ReportPeriodPreset =
@@ -191,3 +191,33 @@ export interface BudgetOverviewStats {
   spendingTrend: SpendingTrendSeries;
   monthlyContributionMinor: number | null;
 }
+
+export interface AccountBalanceSummary {
+  account: Account;
+  currencyCode: string;
+  openingBalanceMinor: number;
+  openingDebtMinor: number;
+  creditLimitMinor: number | null;
+  totalIncomeMinor: number;
+  totalExpensesMinor: number;
+  netMovementMinor: number;
+  transactionCount: number;
+  assetBalanceMinor: number;
+  debtMinor: number;
+  creditSurplusMinor: number;
+  rawDebtMinor: number;
+  signedNetMinor: number;
+}
+
+export interface CurrencyAccountsSummary {
+  currencyCode: string;
+  accounts: AccountBalanceSummary[];
+  totalAssetsMinor: number;
+  totalDebtMinor: number;
+  totalCreditSurplusMinor: number;
+  netPositionMinor: number;
+  activeAccountCount: number;
+  archivedAccountCount: number;
+  creditCardCount: number;
+}
+

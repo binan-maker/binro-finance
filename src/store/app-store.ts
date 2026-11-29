@@ -47,12 +47,14 @@ import {
 } from '@/services/sync/syncEngine';
 import type {
   BackupPayload,
+  CreateAccountInput,
   CreateCategoryInput,
   CreateNotificationInput,
   CreatePaymentMethodInput,
   CreateTagInput,
   CreateTransactionInput,
   RestoreResult,
+  UpdateAccountInput,
   UpdateCategoryInput,
   UpdatePaymentMethodInput,
   UpdateSettingsInput,
@@ -61,6 +63,7 @@ import type {
   UpsertBudgetInput,
 } from '@/types/database';
 import type {
+  Account,
   AppNotification,
   AppSettings,
   Budget,
@@ -166,6 +169,7 @@ interface AppStoreState {
   isLoading: boolean;
   error: string | null;
   settings: AppSettings;
+  accounts: Account[];
   categories: Category[];
   tags: Tag[];
   paymentMethods: PaymentMethodRecord[];
@@ -176,6 +180,7 @@ interface AppStoreState {
   transactionFilters: TransactionFilterState;
   transactionDraft: TransactionDraft | null;
   onboardingCurrencyCode: string | null;
+  accountDraftCurrency: string | null;
   openingBalanceDraft: OpeningBalanceDraft | null;
 
   authUser: GoogleAuthUserProfile | null;
@@ -199,12 +204,20 @@ interface AppStoreState {
   patchTransactionDraft: (patch: Partial<TransactionDraft>) => void;
   clearTransactionDraft: () => void;
   setOnboardingCurrencyCode: (code: string | null) => void;
+  setAccountDraftCurrency: (code: string | null) => void;
   setOpeningBalanceDraft: (draft: OpeningBalanceDraft | null) => void;
   completeOnboarding: (params: {
     currencyCode: string;
     openingBalanceMinor?: number;
   }) => Promise<void>;
   updateSettings: (input: UpdateSettingsInput) => Promise<void>;
+
+  createAccount: (input: CreateAccountInput) => Promise<Account>;
+  updateAccount: (id: string, input: UpdateAccountInput) => Promise<Account>;
+  setDefaultAccount: (id: string) => Promise<Account>;
+  archiveAccount: (id: string, replacementDefaultAccountId?: string) => Promise<Account>;
+  restoreAccount: (id: string) => Promise<Account>;
+  deleteAccount: (id: string) => Promise<void>;
 
   createTransaction: (input: CreateTransactionInput) => Promise<Transaction>;
   updateTransaction: (id: string, input: UpdateTransactionInput) => Promise<Transaction>;
@@ -254,6 +267,7 @@ interface AppStoreState {
 async function loadSnapshot() {
   const [
     settings,
+    accounts,
     categories,
     tags,
     paymentMethods,
@@ -266,6 +280,7 @@ async function loadSnapshot() {
     entitlement,
   ] = await Promise.all([
     repositories.settings.get(),
+    repositories.accounts.getAll({ includeArchived: true }),
     repositories.categories.getAll({ includeArchived: true }),
     repositories.tags.getAll({ includeArchived: true }),
     repositories.paymentMethods.getAll({ includeArchived: true }),
@@ -284,6 +299,7 @@ async function loadSnapshot() {
 
   return {
     settings,
+    accounts,
     categories,
     tags,
     paymentMethods,
@@ -310,6 +326,7 @@ export const useAppStore = create<AppStoreState>((set, get) => {
     isLoading: false,
     error: null,
     settings: DEFAULT_SETTINGS,
+    accounts: [],
     categories: [],
     tags: [],
     paymentMethods: [],
@@ -320,6 +337,7 @@ export const useAppStore = create<AppStoreState>((set, get) => {
     transactionFilters: createDefaultTransactionFilters(),
     transactionDraft: null,
     onboardingCurrencyCode: null,
+    accountDraftCurrency: null,
     openingBalanceDraft: null,
 
     authUser: null,
@@ -360,7 +378,13 @@ export const useAppStore = create<AppStoreState>((set, get) => {
             openingBalanceCurrencyCode: detectedCurrency,
             currencyInitialized: true,
           });
-          snapshot = { ...snapshot, settings: updatedSettings };
+          await repositories.accounts.setupOnboardingAccount({
+            currencyCode: detectedCurrency,
+          });
+          const refreshedAccounts = await repositories.accounts.getAll({
+            includeArchived: true,
+          });
+          snapshot = { ...snapshot, settings: updatedSettings, accounts: refreshedAccounts };
         }
 
         set({
@@ -462,6 +486,10 @@ export const useAppStore = create<AppStoreState>((set, get) => {
       set({ onboardingCurrencyCode: code });
     },
 
+    setAccountDraftCurrency: (code) => {
+      set({ accountDraftCurrency: code });
+    },
+
     setOpeningBalanceDraft: (draft) => {
       set({ openingBalanceDraft: draft });
     },
@@ -469,27 +497,31 @@ export const useAppStore = create<AppStoreState>((set, get) => {
     completeOnboarding: async ({ currencyCode, openingBalanceMinor }) => {
       set({ isLoading: true, error: null });
       try {
-        const currentSettings = get().settings;
-        const nextOpeningBalanceMinor =
-          openingBalanceMinor !== undefined
-            ? openingBalanceMinor
-            : currentSettings.openingBalanceMinor;
-        const nextOpeningBalanceCurrencyCode =
-          openingBalanceMinor !== undefined
-            ? currencyCode
-            : currentSettings.openingBalanceMinor > 0
-              ? currentSettings.openingBalanceCurrencyCode
-              : currencyCode;
+        const normalizedCurrency = currencyCode.trim().toUpperCase();
+        await repositories.accounts.setupOnboardingAccount({
+          currencyCode: normalizedCurrency,
+          openingBalanceMinor,
+        });
 
         const updated = await repositories.settings.update({
-          currencyCode,
-          openingBalanceMinor: nextOpeningBalanceMinor,
-          openingBalanceCurrencyCode: nextOpeningBalanceCurrencyCode,
+          currencyCode: normalizedCurrency,
+          openingBalanceMinor: 0,
+          openingBalanceCurrencyCode: normalizedCurrency,
           onboardingCompleted: true,
           currencyInitialized: true,
         });
-        set({ settings: updated, onboardingCurrencyCode: null, isLoading: false });
-        void trackAnalyticsEvent('onboarding_completed', { currency_code: currencyCode });
+        const [accounts, pendingOutboxCount] = await Promise.all([
+          repositories.accounts.getAll({ includeArchived: true }),
+          repositories.sync.getPendingOutboxCount(),
+        ]);
+        set({
+          settings: updated,
+          accounts,
+          pendingOutboxCount,
+          onboardingCurrencyCode: null,
+          isLoading: false,
+        });
+        void trackAnalyticsEvent('onboarding_completed', { currency_code: normalizedCurrency });
         scheduleBackgroundSync();
       } catch (error) {
         set({
@@ -515,13 +547,79 @@ export const useAppStore = create<AppStoreState>((set, get) => {
       }
     },
 
-    createTransaction: async (input) => {
-      const created = await repositories.transactions.create(input);
-      const [transactions, pendingOutboxCount] = await Promise.all([
-        repositories.transactions.getAll(),
+    createAccount: async (input) => {
+      const created = await repositories.accounts.create(input);
+      const [accounts, pendingOutboxCount] = await Promise.all([
+        repositories.accounts.getAll({ includeArchived: true }),
         repositories.sync.getPendingOutboxCount(),
       ]);
-      set({ transactions, pendingOutboxCount });
+      set({ accounts, pendingOutboxCount });
+      scheduleBackgroundSync();
+      return created;
+    },
+
+    updateAccount: async (id, input) => {
+      const updated = await repositories.accounts.update(id, input);
+      const [accounts, pendingOutboxCount] = await Promise.all([
+        repositories.accounts.getAll({ includeArchived: true }),
+        repositories.sync.getPendingOutboxCount(),
+      ]);
+      set({ accounts, pendingOutboxCount });
+      scheduleBackgroundSync();
+      return updated;
+    },
+
+    setDefaultAccount: async (id) => {
+      const updated = await repositories.accounts.setDefault(id);
+      const [accounts, pendingOutboxCount] = await Promise.all([
+        repositories.accounts.getAll({ includeArchived: true }),
+        repositories.sync.getPendingOutboxCount(),
+      ]);
+      set({ accounts, pendingOutboxCount });
+      scheduleBackgroundSync();
+      return updated;
+    },
+
+    archiveAccount: async (id, replacementDefaultAccountId) => {
+      const updated = await repositories.accounts.archive(id, replacementDefaultAccountId);
+      const [accounts, pendingOutboxCount] = await Promise.all([
+        repositories.accounts.getAll({ includeArchived: true }),
+        repositories.sync.getPendingOutboxCount(),
+      ]);
+      set({ accounts, pendingOutboxCount });
+      scheduleBackgroundSync();
+      return updated;
+    },
+
+    restoreAccount: async (id) => {
+      const updated = await repositories.accounts.restore(id);
+      const [accounts, pendingOutboxCount] = await Promise.all([
+        repositories.accounts.getAll({ includeArchived: true }),
+        repositories.sync.getPendingOutboxCount(),
+      ]);
+      set({ accounts, pendingOutboxCount });
+      scheduleBackgroundSync();
+      return updated;
+    },
+
+    deleteAccount: async (id) => {
+      await repositories.accounts.delete(id);
+      const [accounts, pendingOutboxCount] = await Promise.all([
+        repositories.accounts.getAll({ includeArchived: true }),
+        repositories.sync.getPendingOutboxCount(),
+      ]);
+      set({ accounts, pendingOutboxCount });
+      scheduleBackgroundSync();
+    },
+
+    createTransaction: async (input) => {
+      const created = await repositories.transactions.create(input);
+      const [transactions, accounts, pendingOutboxCount] = await Promise.all([
+        repositories.transactions.getAll(),
+        repositories.accounts.getAll({ includeArchived: true }),
+        repositories.sync.getPendingOutboxCount(),
+      ]);
+      set({ transactions, accounts, pendingOutboxCount });
 
       void trackAnalyticsEvent('transaction_created', {
         tx_type: created.type,
@@ -582,11 +680,12 @@ export const useAppStore = create<AppStoreState>((set, get) => {
 
     updateTransaction: async (id, input) => {
       const updated = await repositories.transactions.update(id, input);
-      const [transactions, pendingOutboxCount] = await Promise.all([
+      const [transactions, accounts, pendingOutboxCount] = await Promise.all([
         repositories.transactions.getAll(),
+        repositories.accounts.getAll({ includeArchived: true }),
         repositories.sync.getPendingOutboxCount(),
       ]);
-      set({ transactions, pendingOutboxCount });
+      set({ transactions, accounts, pendingOutboxCount });
       scheduleBackgroundSync();
       return updated;
     },
@@ -777,12 +876,19 @@ export const useAppStore = create<AppStoreState>((set, get) => {
           openingBalanceCurrencyCode: detectedCurrency,
           currencyInitialized: true,
         });
-        snapshot = { ...snapshot, settings: updatedSettings };
+        await repositories.accounts.setupOnboardingAccount({
+          currencyCode: detectedCurrency,
+        });
+        const refreshedAccounts = await repositories.accounts.getAll({
+          includeArchived: true,
+        });
+        snapshot = { ...snapshot, settings: updatedSettings, accounts: refreshedAccounts };
 
         set({
           ...snapshot,
           transactionDraft: null,
           onboardingCurrencyCode: null,
+          accountDraftCurrency: null,
           openingBalanceDraft: null,
           transactionFilters: createDefaultTransactionFilters(),
           homeSignInReminderDismissed: false,
@@ -1074,7 +1180,13 @@ export const useAppStore = create<AppStoreState>((set, get) => {
           openingBalanceCurrencyCode: detectedCurrency,
           currencyInitialized: true,
         });
-        snapshot = { ...snapshot, settings: updatedSettings };
+        await repositories.accounts.setupOnboardingAccount({
+          currencyCode: detectedCurrency,
+        });
+        const refreshedAccounts = await repositories.accounts.getAll({
+          includeArchived: true,
+        });
+        snapshot = { ...snapshot, settings: updatedSettings, accounts: refreshedAccounts };
 
         set({
           ...snapshot,
@@ -1083,6 +1195,7 @@ export const useAppStore = create<AppStoreState>((set, get) => {
           entitlement: DEFAULT_FREE_ENTITLEMENT,
           transactionDraft: null,
           onboardingCurrencyCode: null,
+          accountDraftCurrency: null,
           openingBalanceDraft: null,
           transactionFilters: createDefaultTransactionFilters(),
           homeSignInReminderDismissed: false,

@@ -34,6 +34,7 @@ export type SyncStatus =
 export type SyncEntityType =
   | 'profile'
   | 'settings'
+  | 'account'
   | 'category'
   | 'payment_method'
   | 'tag'
@@ -42,6 +43,27 @@ export type SyncEntityType =
   | 'budget';
 
 export type SyncOperationType = 'upsert' | 'delete';
+
+export type AccountType = 'cash' | 'bank' | 'wallet' | 'credit_card';
+
+export interface Account {
+  id: string;
+  name: string;
+  type: AccountType;
+  isSavingsAccount: boolean;
+  currencyCode: string;
+  openingBalanceMinor: number;
+  openingDebtMinor: number;
+  creditLimitMinor: number | null;
+  icon: string;
+  color: string;
+  includeInNetWorth: boolean;
+  isDefault: boolean;
+  isArchived: boolean;
+  sortOrder: number;
+  createdAt: string;
+  updatedAt: string;
+}
 
 export type EntitlementTier = 'free' | 'pro';
 
@@ -82,6 +104,7 @@ export interface Transaction {
   title: string;
   amountMinor: number;
   currencyCode: string; // ISO 4217 code stored per transaction
+  accountId?: string | null; // optional on V1 legacy DTOs/tests, populated on DB rows post-V6
   categoryId: string | null;
   categoryNameSnapshot: string;
   paymentMethodId: string | null;

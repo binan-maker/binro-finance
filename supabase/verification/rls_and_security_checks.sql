@@ -1,9 +1,9 @@
 -- ==============================================================================
 -- BinRo Finance — Security & RLS Verification Queries
 -- ==============================================================================
--- Run inside Supabase SQL Editor (after applying migrations 001..003) to verify
--- RLS enablement, storage bucket privacy, entitlement read-only locks, and
--- analytics isolation.
+-- Run inside Supabase SQL Editor (after applying migrations 001..006) to verify
+-- RLS enablement, storage bucket privacy, entitlement read-only locks, accounts
+-- constraints/RLS, and analytics isolation.
 -- ==============================================================================
 
 -- 1. Confirm RLS is enabled on every public table
@@ -56,3 +56,15 @@ SELECT
   pg_get_constraintdef(oid) AS definition
 FROM pg_constraint
 WHERE conrelid = 'public.analytics_events'::regclass;
+
+-- 7. Confirm `public.accounts` constraints, partial unique indexes, and same-user FK on `transactions`
+SELECT
+  conname,
+  pg_get_constraintdef(oid) AS definition
+FROM pg_constraint
+WHERE conrelid IN ('public.accounts'::regclass, 'public.transactions'::regclass)
+  AND (
+    conname LIKE 'chk_accounts_%'
+    OR conname = 'fk_transactions_account_same_user'
+  )
+ORDER BY conname;
