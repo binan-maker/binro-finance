@@ -1,53 +1,73 @@
-/**
- * Below are the colors that are used in the app. The colors are defined in the light and dark mode.
- * There are many other ways to style your app. For example, [Nativewind](https://www.nativewind.dev/), [Tamagui](https://tamagui.dev/), [unistyles](https://unistyl.es/), etc.
- */
-
-import '@/global.css';
-
 import { Platform } from 'react-native';
 
 export const Colors = {
   light: {
-    text: '#000000',
-    background: '#ffffff',
-    backgroundElement: '#F0F0F3',
-    backgroundSelected: '#E0E1E6',
-    textSecondary: '#60646C',
+    text: '#0F1412',
+    textSecondary: '#5B6560',
+    textMuted: '#84908A',
+    background: '#F5F7F6',
+    surface: '#FFFFFF',
+    surfaceElevated: '#EAEFED',
+    backgroundElement: '#EAEFED',
+    backgroundSelected: '#DCE5E0',
+    border: '#DFE6E2',
+    primary: '#059669',
+    primaryBright: '#10B981',
+    primarySoft: '#D1FAE5',
+    primaryText: '#FFFFFF',
+    income: '#15803D',
+    incomeSoft: '#DCFCE7',
+    expense: '#DC2626',
+    expenseSoft: '#FEE2E2',
+    warning: '#B45309',
+    warningSoft: '#FEF3C7',
+    danger: '#DC2626',
+    dangerSoft: '#FEE2E2',
+    tabBar: '#FFFFFF',
+    shadow: '#000000',
   },
   dark: {
-    text: '#ffffff',
-    background: '#000000',
-    backgroundElement: '#212225',
-    backgroundSelected: '#2E3135',
-    textSecondary: '#B0B4BA',
+    text: '#F4F7F5',
+    textSecondary: '#9CA3AF',
+    textMuted: '#6B7280',
+    background: '#07090A',
+    surface: '#111416',
+    surfaceElevated: '#1A1F22',
+    backgroundElement: '#1A1F22',
+    backgroundSelected: '#262D31',
+    border: '#22282C',
+    primary: '#16C784',
+    primaryBright: '#10B981',
+    primarySoft: '#0D2B20',
+    primaryText: '#04140D',
+    income: '#16C784',
+    incomeSoft: '#0C291E',
+    expense: '#EF4444',
+    expenseSoft: '#2C1215',
+    warning: '#F59E0B',
+    warningSoft: '#2A1F0A',
+    danger: '#EF4444',
+    dangerSoft: '#2C1215',
+    tabBar: '#0D1012',
+    shadow: '#000000',
   },
 } as const;
 
+export type ThemeColors = (typeof Colors)['light'] | (typeof Colors)['dark'];
 export type ThemeColor = keyof typeof Colors.light & keyof typeof Colors.dark;
 
 export const Fonts = Platform.select({
   ios: {
-    /** iOS `UIFontDescriptorSystemDesignDefault` */
     sans: 'system-ui',
-    /** iOS `UIFontDescriptorSystemDesignSerif` */
     serif: 'ui-serif',
-    /** iOS `UIFontDescriptorSystemDesignRounded` */
     rounded: 'ui-rounded',
-    /** iOS `UIFontDescriptorSystemDesignMonospaced` */
     mono: 'ui-monospace',
   },
   default: {
-    sans: 'normal',
+    sans: 'sans-serif',
     serif: 'serif',
-    rounded: 'normal',
+    rounded: 'sans-serif',
     mono: 'monospace',
-  },
-  web: {
-    sans: 'var(--font-display)',
-    serif: 'var(--font-serif)',
-    rounded: 'var(--font-rounded)',
-    mono: 'var(--font-mono)',
   },
 });
 
@@ -58,8 +78,16 @@ export const Spacing = {
   three: 16,
   four: 24,
   five: 32,
-  six: 64,
+  six: 48,
 } as const;
 
-export const BottomTabInset = Platform.select({ ios: 50, android: 80 }) ?? 0;
+export const Radius = {
+  sm: 10,
+  md: 14,
+  lg: 18,
+  xl: 24,
+  full: 999,
+} as const;
+
+export const BottomTabInset = Platform.select({ ios: 88, android: 86 }) ?? 86;
 export const MaxContentWidth = 800;
