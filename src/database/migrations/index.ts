@@ -13,6 +13,8 @@ import { v6AccountsMigration } from './006_v6_accounts';
 import { v6_1AccountGuardsMigration } from './007_v6_1_account_guards';
 import { v8Stage2TxAccountGuardsMigration } from './008_v8_stage2_tx_account_guards';
 import { v9Stage3TransfersMigration } from './009_v9_stage3_transfers';
+import { v10Stage4SavingsPotsMigration } from './010_v10_stage4_savings_pots';
+import { v11Stage5PotSpendingMigration } from './011_v11_stage5_pot_spending';
 import type { DatabaseMigration } from './types';
 
 export const MIGRATIONS: readonly DatabaseMigration[] = [
@@ -25,6 +27,8 @@ export const MIGRATIONS: readonly DatabaseMigration[] = [
   v6_1AccountGuardsMigration,
   v8Stage2TxAccountGuardsMigration,
   v9Stage3TransfersMigration,
+  v10Stage4SavingsPotsMigration,
+  v11Stage5PotSpendingMigration,
 ];
 
 interface UserVersionRow {

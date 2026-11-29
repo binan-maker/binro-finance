@@ -46,18 +46,23 @@ import {
   waitForInFlightSync,
 } from '@/services/sync/syncEngine';
 import type {
+  AllocateToPotInput,
   BackupPayload,
   CreateAccountInput,
   CreateCategoryInput,
   CreateNotificationInput,
   CreatePaymentMethodInput,
+  CreateSavingsPotInput,
   CreateTagInput,
   CreateTransactionInput,
   CreateTransferInput,
+  ReleaseFromPotInput,
   RestoreResult,
+  TransferBetweenPotsInput,
   UpdateAccountInput,
   UpdateCategoryInput,
   UpdatePaymentMethodInput,
+  UpdateSavingsPotInput,
   UpdateSettingsInput,
   UpdateTagInput,
   UpdateTransactionInput,
@@ -71,6 +76,8 @@ import type {
   Budget,
   Category,
   PaymentMethodRecord,
+  SavingsPot,
+  SavingsPotOperation,
   SyncStateSnapshot,
   Tag,
   Transaction,
@@ -101,6 +108,7 @@ export interface TransactionDraft {
   amountText: string;
   currencyCode: string;
   accountId: string | null;
+  savingsPotId: string | null;
   title: string;
   categoryId: string | null;
   tagIds: string[];
@@ -180,6 +188,8 @@ interface AppStoreState {
   error: string | null;
   settings: AppSettings;
   accounts: Account[];
+  savingsPots: SavingsPot[];
+  savingsPotOperations: SavingsPotOperation[];
   categories: Category[];
   tags: Tag[];
   paymentMethods: PaymentMethodRecord[];
@@ -239,6 +249,15 @@ interface AppStoreState {
   updateTransfer: (id: string, input: UpdateTransferInput) => Promise<Transfer>;
   deleteTransfer: (id: string) => Promise<void>;
 
+  createSavingsPot: (input: CreateSavingsPotInput) => Promise<SavingsPot>;
+  updateSavingsPot: (id: string, input: UpdateSavingsPotInput) => Promise<SavingsPot>;
+  archiveSavingsPot: (id: string) => Promise<SavingsPot>;
+  restoreSavingsPot: (id: string) => Promise<SavingsPot>;
+  deleteSavingsPot: (id: string) => Promise<void>;
+  allocateToPot: (input: AllocateToPotInput) => Promise<SavingsPotOperation>;
+  releaseFromPot: (input: ReleaseFromPotInput) => Promise<SavingsPotOperation>;
+  transferBetweenPots: (input: TransferBetweenPotsInput) => Promise<SavingsPotOperation>;
+
   createCategory: (input: CreateCategoryInput) => Promise<Category>;
   updateCategory: (id: string, input: UpdateCategoryInput) => Promise<Category>;
 
@@ -284,6 +303,8 @@ async function loadSnapshot() {
   const [
     settings,
     accounts,
+    savingsPots,
+    savingsPotOperations,
     categories,
     tags,
     paymentMethods,
@@ -298,6 +319,8 @@ async function loadSnapshot() {
   ] = await Promise.all([
     repositories.settings.get(),
     repositories.accounts.getAll({ includeArchived: true }),
+    repositories.savingsPots.getAllPots({ includeArchived: true }),
+    repositories.savingsPots.getAllOperations(),
     repositories.categories.getAll({ includeArchived: true }),
     repositories.tags.getAll({ includeArchived: true }),
     repositories.paymentMethods.getAll({ includeArchived: true }),
@@ -318,6 +341,8 @@ async function loadSnapshot() {
   return {
     settings,
     accounts,
+    savingsPots,
+    savingsPotOperations,
     categories,
     tags,
     paymentMethods,
@@ -346,6 +371,8 @@ export const useAppStore = create<AppStoreState>((set, get) => {
     error: null,
     settings: DEFAULT_SETTINGS,
     accounts: [],
+    savingsPots: [],
+    savingsPotOperations: [],
     categories: [],
     tags: [],
     paymentMethods: [],
@@ -639,11 +666,14 @@ export const useAppStore = create<AppStoreState>((set, get) => {
 
     createTransaction: async (input) => {
       const created = await repositories.transactions.create(input);
-      const [transactions, accounts, pendingOutboxCount] = await Promise.all([
-        repositories.transactions.getAll(),
-        repositories.accounts.getAll({ includeArchived: true }),
-        repositories.sync.getPendingOutboxCount(),
-      ]);
+      const [transactions, accounts, savingsPotOperations, savingsPots, pendingOutboxCount] =
+        await Promise.all([
+          repositories.transactions.getAll(),
+          repositories.accounts.getAll({ includeArchived: true }),
+          repositories.savingsPots.getAllOperations(),
+          repositories.savingsPots.getAllPots({ includeArchived: true }),
+          repositories.sync.getPendingOutboxCount(),
+        ]);
 
       let nextLastUsedMap = get().lastUsedAccountByTypeCurrency;
       if (created.accountId) {
@@ -668,6 +698,8 @@ export const useAppStore = create<AppStoreState>((set, get) => {
       set({
         transactions,
         accounts,
+        savingsPotOperations,
+        savingsPots,
         pendingOutboxCount,
         lastUsedAccountByTypeCurrency: nextLastUsedMap,
       });
@@ -731,24 +763,30 @@ export const useAppStore = create<AppStoreState>((set, get) => {
 
     updateTransaction: async (id, input) => {
       const updated = await repositories.transactions.update(id, input);
-      const [transactions, accounts, pendingOutboxCount] = await Promise.all([
-        repositories.transactions.getAll(),
-        repositories.accounts.getAll({ includeArchived: true }),
-        repositories.sync.getPendingOutboxCount(),
-      ]);
-      set({ transactions, accounts, pendingOutboxCount });
+      const [transactions, accounts, savingsPotOperations, savingsPots, pendingOutboxCount] =
+        await Promise.all([
+          repositories.transactions.getAll(),
+          repositories.accounts.getAll({ includeArchived: true }),
+          repositories.savingsPots.getAllOperations(),
+          repositories.savingsPots.getAllPots({ includeArchived: true }),
+          repositories.sync.getPendingOutboxCount(),
+        ]);
+      set({ transactions, accounts, savingsPotOperations, savingsPots, pendingOutboxCount });
       scheduleBackgroundSync();
       return updated;
     },
 
     deleteTransaction: async (id) => {
       await repositories.transactions.delete(id);
-      const [transactions, accounts, pendingOutboxCount] = await Promise.all([
-        repositories.transactions.getAll(),
-        repositories.accounts.getAll({ includeArchived: true }),
-        repositories.sync.getPendingOutboxCount(),
-      ]);
-      set({ transactions, accounts, pendingOutboxCount });
+      const [transactions, accounts, savingsPotOperations, savingsPots, pendingOutboxCount] =
+        await Promise.all([
+          repositories.transactions.getAll(),
+          repositories.accounts.getAll({ includeArchived: true }),
+          repositories.savingsPots.getAllOperations(),
+          repositories.savingsPots.getAllPots({ includeArchived: true }),
+          repositories.sync.getPendingOutboxCount(),
+        ]);
+      set({ transactions, accounts, savingsPotOperations, savingsPots, pendingOutboxCount });
       scheduleBackgroundSync();
     },
 
@@ -785,6 +823,96 @@ export const useAppStore = create<AppStoreState>((set, get) => {
       ]);
       set({ transfers, accounts, pendingOutboxCount });
       scheduleBackgroundSync();
+    },
+
+    createSavingsPot: async (input) => {
+      const created = await repositories.savingsPots.createPot(input);
+      const [savingsPots, pendingOutboxCount] = await Promise.all([
+        repositories.savingsPots.getAllPots({ includeArchived: true }),
+        repositories.sync.getPendingOutboxCount(),
+      ]);
+      set({ savingsPots, pendingOutboxCount });
+      scheduleBackgroundSync();
+      return created;
+    },
+
+    updateSavingsPot: async (id, input) => {
+      const updated = await repositories.savingsPots.updatePot(id, input);
+      const [savingsPots, pendingOutboxCount] = await Promise.all([
+        repositories.savingsPots.getAllPots({ includeArchived: true }),
+        repositories.sync.getPendingOutboxCount(),
+      ]);
+      set({ savingsPots, pendingOutboxCount });
+      scheduleBackgroundSync();
+      return updated;
+    },
+
+    archiveSavingsPot: async (id) => {
+      const updated = await repositories.savingsPots.archivePot(id);
+      const [savingsPots, pendingOutboxCount] = await Promise.all([
+        repositories.savingsPots.getAllPots({ includeArchived: true }),
+        repositories.sync.getPendingOutboxCount(),
+      ]);
+      set({ savingsPots, pendingOutboxCount });
+      scheduleBackgroundSync();
+      return updated;
+    },
+
+    restoreSavingsPot: async (id) => {
+      const updated = await repositories.savingsPots.restorePot(id);
+      const [savingsPots, pendingOutboxCount] = await Promise.all([
+        repositories.savingsPots.getAllPots({ includeArchived: true }),
+        repositories.sync.getPendingOutboxCount(),
+      ]);
+      set({ savingsPots, pendingOutboxCount });
+      scheduleBackgroundSync();
+      return updated;
+    },
+
+    deleteSavingsPot: async (id) => {
+      await repositories.savingsPots.deletePot(id);
+      const [savingsPots, pendingOutboxCount] = await Promise.all([
+        repositories.savingsPots.getAllPots({ includeArchived: true }),
+        repositories.sync.getPendingOutboxCount(),
+      ]);
+      set({ savingsPots, pendingOutboxCount });
+      scheduleBackgroundSync();
+    },
+
+    allocateToPot: async (input) => {
+      const created = await repositories.savingsPots.allocate(input);
+      const [savingsPotOperations, savingsPots, pendingOutboxCount] = await Promise.all([
+        repositories.savingsPots.getAllOperations(),
+        repositories.savingsPots.getAllPots({ includeArchived: true }),
+        repositories.sync.getPendingOutboxCount(),
+      ]);
+      set({ savingsPotOperations, savingsPots, pendingOutboxCount });
+      scheduleBackgroundSync();
+      return created;
+    },
+
+    releaseFromPot: async (input) => {
+      const created = await repositories.savingsPots.release(input);
+      const [savingsPotOperations, savingsPots, pendingOutboxCount] = await Promise.all([
+        repositories.savingsPots.getAllOperations(),
+        repositories.savingsPots.getAllPots({ includeArchived: true }),
+        repositories.sync.getPendingOutboxCount(),
+      ]);
+      set({ savingsPotOperations, savingsPots, pendingOutboxCount });
+      scheduleBackgroundSync();
+      return created;
+    },
+
+    transferBetweenPots: async (input) => {
+      const created = await repositories.savingsPots.transferBetweenPots(input);
+      const [savingsPotOperations, savingsPots, pendingOutboxCount] = await Promise.all([
+        repositories.savingsPots.getAllOperations(),
+        repositories.savingsPots.getAllPots({ includeArchived: true }),
+        repositories.sync.getPendingOutboxCount(),
+      ]);
+      set({ savingsPotOperations, savingsPots, pendingOutboxCount });
+      scheduleBackgroundSync();
+      return created;
     },
 
     createCategory: async (input) => {

@@ -1,4 +1,4 @@
-import type { Account, Budget } from './models';
+import type { Account, Budget, SavingsPot } from './models';
 
 export type ReportPeriod = 'daily' | 'weekly' | 'monthly' | 'yearly' | 'custom';
 export type ReportPeriodPreset =
@@ -222,4 +222,55 @@ export interface CurrencyAccountsSummary {
   archivedAccountCount: number;
   creditCardCount: number;
 }
+
+export interface PotAccountBackingBreakdown {
+  accountId: string;
+  accountName: string;
+  accountType: Account['type'];
+  isArchived: boolean;
+  reservedMinor: number;
+}
+
+export interface SavingsPotSummary {
+  pot: SavingsPot;
+  currencyCode: string;
+  currentBalanceMinor: number;
+  targetAmountMinor: number | null;
+  remainingToTargetMinor: number | null;
+  overTargetMinor: number;
+  progressPercent: number;
+  isGoalReached: boolean;
+  backingAccounts: PotAccountBackingBreakdown[];
+  operationCount: number;
+  lastActivityDate: string | null;
+}
+
+export interface AccountPotReservationItem {
+  potId: string;
+  potName: string;
+  potIcon: string;
+  potColor: string;
+  isArchived: boolean;
+  reservedMinor: number;
+}
+
+export interface AccountReservationSummary {
+  accountId: string;
+  currencyCode: string;
+  actualBalanceMinor: number;
+  reservedInPotsMinor: number;
+  unreservedAvailableMinor: number;
+  potBreakdown: AccountPotReservationItem[];
+}
+
+export interface CurrencyPotsSummary {
+  currencyCode: string;
+  pots: SavingsPotSummary[];
+  totalReservedMinor: number;
+  totalAssetsMinor: number;
+  totalUnreservedAssetsMinor: number;
+  activePotCount: number;
+  archivedPotCount: number;
+}
+
 

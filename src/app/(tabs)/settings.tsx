@@ -45,6 +45,7 @@ export default function SettingsScreen() {
 
   const settings = useAppStore((s) => s.settings);
   const accounts = useAppStore((s) => s.accounts);
+  const savingsPots = useAppStore((s) => s.savingsPots);
   const currencies = useAppStore((s) => s.currencies);
   const authUser = useAppStore((s) => s.authUser);
   const authBusy = useAppStore((s) => s.authBusy);
@@ -59,6 +60,7 @@ export default function SettingsScreen() {
 
   const activeCurrency = getCurrencyConfig(settings.currencyCode, currencies);
   const activeAccountCount = accounts.filter((a) => !a.isArchived).length;
+  const activePotCount = savingsPots.filter((p) => !p.isArchived).length;
   const todayISO = getTodayISODate();
 
   const avatarImageUri =
@@ -298,6 +300,13 @@ export default function SettingsScreen() {
           label="Accounts"
           value={`${activeAccountCount} active`}
           onPress={() => router.push('/accounts')}
+        />
+        <View style={[styles.divider, { backgroundColor: theme.border }]} />
+        <SettingsRow
+          icon="sparkles-outline"
+          label="Savings Pots"
+          value={`${activePotCount} active`}
+          onPress={() => router.push('/pots')}
         />
         <View style={[styles.divider, { backgroundColor: theme.border }]} />
         <SettingsRow

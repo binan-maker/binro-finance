@@ -77,7 +77,13 @@ export default function CurrencyScreen() {
     setErrorMsg(null);
 
     if (isDraftMode) {
-      patchTransactionDraft({ currencyCode: currency.code });
+      const sameCurrency =
+        transactionDraft?.currencyCode?.trim().toUpperCase() ===
+        currency.code.trim().toUpperCase();
+      patchTransactionDraft({
+        currencyCode: currency.code,
+        savingsPotId: sameCurrency ? (transactionDraft?.savingsPotId ?? null) : null,
+      });
       if (router.canGoBack()) {
         router.back();
       }

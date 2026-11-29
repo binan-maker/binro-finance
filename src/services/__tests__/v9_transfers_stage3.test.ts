@@ -6,9 +6,6 @@ import * as path from 'node:path';
 import type { SqlBindValue, SqlDatabaseAdapter } from '@/database/driver';
 import { MIGRATIONS, runMigrations } from '@/database/migrations';
 import { createRepositories } from '@/database/repositories/factory';
-import type { SyncOutboxRow } from '@/types/database';
-
-type Repositories = ReturnType<typeof createRepositories>;
 import {
   buildReportAnalytics,
   calculateAccountAvailableBalanceMinor,
@@ -20,12 +17,15 @@ import {
   summarizeCurrencyAccounts,
 } from '@/services/calculations/financialCalculations';
 import { ENTITY_PUSH_ORDER } from '@/services/sync/syncEngine';
+import type { SyncOutboxRow } from '@/types/database';
 import {
   getEligibleCreditCardsForRepayment,
   getEligibleTransferDestinationAccounts,
   getEligibleTransferSourceAccounts,
 } from '@/utils/accountSelection';
 import { validateBackupPayload, validateTransferInput } from '@/utils/validation';
+
+type Repositories = ReturnType<typeof createRepositories>;
 
 function createBunSqliteAdapter(): SqlDatabaseAdapter {
   const raw = new Database(':memory:');
@@ -88,7 +88,7 @@ describe('BinRo Stage 3 Transfers & Credit-Card Repayments (V9)', () => {
 
   test('runs V9 migration cleanly and transfers funds Cash -> Bank -> Wallet -> Cash preserving net worth & excluding income/expense/reports/budgets', async () => {
     const version = await runMigrations(db);
-    expect(version).toBe(9);
+    expect(version).toBe(11);
 
     const cash = (await repos.accounts.getDefaultByCurrency('INR'))!;
     await repos.accounts.update(cash.id, { openingBalanceMinor: 100000 }); // 1,000.00
@@ -541,8 +541,8 @@ describe('BinRo Stage 3 Transfers & Credit-Card Repayments (V9)', () => {
   });
 
   test('supports atomic editing (using pre-transfer balance & historical archived account rules), soft deletion, and outbox enqueueing', async () => {
-    const cash = (await repos.accounts.getDefaultByCurrency('INR'))!;
-    await repos.accounts.update(cash.id, { openingBalanceMinor: 50000 });
+    const cashInitial = (await repos.accounts.getDefaultByCurrency('INR'))!;
+    const cash = await repos.accounts.update(cashInitial.id, { openingBalanceMinor: 50000 });
     const bank = await repos.accounts.create({
       name: 'Axis Bank',
       type: 'bank',
@@ -554,6 +554,11 @@ describe('BinRo Stage 3 Transfers & Credit-Card Repayments (V9)', () => {
       type: 'wallet',
       currencyCode: 'INR',
       openingBalanceMinor: 10000,
+    });
+
+    await repos.sync.updateSyncState({
+      linkedUserId: 'local',
+      linkedUserEmail: null,
     });
 
     const tr = await repos.transfers.create({
@@ -718,7 +723,7 @@ describe('BinRo Stage 3 Transfers & Credit-Card Repayments (V9)', () => {
     });
 
     const upgradedVersion = await runMigrations(v8Db);
-    expect(upgradedVersion).toBe(9);
+    expect(upgradedVersion).toBe(11);
     const v9Repos = createRepositories(async () => v8Db);
     expect((await v9Repos.accounts.getById(v8Bank.id))?.openingBalanceMinor).toBe(80000);
     expect((await v9Repos.transactions.getById(v8Tx.id))?.title).toBe('Pre-V9 Coffee');
@@ -780,7 +785,7 @@ describe('BinRo Stage 3 Transfers & Credit-Card Repayments (V9)', () => {
 
     // Backup V7 roundtrip
     const exported = await repos.backup.exportAll('3.0.0');
-    expect(exported.schemaVersion).toBe(7);
+    expect(exported.schemaVersion).toBe(9);
     expect(exported.transfers?.length).toBe(2);
     expect(validateBackupPayload(exported).valid).toBe(true);
 
@@ -813,7 +818,10 @@ describe('BinRo Stage 3 Transfers & Credit-Card Repayments (V9)', () => {
     // Remote bundle skips invalid cross-currency transfer while applying valid one
     const validRemoteId = 'remote-tr-valid-1';
     const badRemoteId = 'remote-tr-bad-currency';
-    await repos.sync.setAuthSession('user-stage3-sync', 's3@example.com');
+    await repos.sync.updateSyncState({
+      linkedUserId: 'user-stage3-sync',
+      linkedUserEmail: 's3@example.com',
+    });
     await repos.sync.applyRemoteBundle({
       accounts: [],
       categories: [],
@@ -872,9 +880,172 @@ describe('BinRo Stage 3 Transfers & Credit-Card Repayments (V9)', () => {
     expect(newScreen).toContain('savingRef.current');
     expect(repayScreen).toContain('savingRef.current');
     expect(detailScreen).toContain('savingRef.current');
+    expect(repayScreen).toContain('Avail. credit');
+    expect(detailScreen).toContain('label="Status"');
     expect(txTabScreen).toContain("value: 'transfers'");
     expect(txTabScreen).toContain('TransferRowItem');
     expect(accDetailScreen).toContain('Transfers & Repayments');
     expect(accDetailScreen).toContain('linkedTransfers.length');
+  });
+
+  test('handles 0-decimal (JPY) and 3-decimal (KWD) transfers/repayments, credit limit available credit updates, wallet repayment, cross-user guards, repeated delete safety, and LWW/tombstone sync', async () => {
+    // 0-decimal currency (JPY)
+    const jpyBank = await repos.accounts.create({
+      name: 'MUFG Yen',
+      type: 'bank',
+      currencyCode: 'JPY',
+      openingBalanceMinor: 50000,
+    });
+    const jpyCash = await repos.accounts.create({
+      name: 'JPY Pocket',
+      type: 'cash',
+      currencyCode: 'JPY',
+      openingBalanceMinor: 10000,
+    });
+    await repos.transfers.create({
+      kind: 'transfer',
+      fromAccountId: jpyBank.id,
+      toAccountId: jpyCash.id,
+      amountMinor: 12500,
+      currencyCode: 'JPY',
+      transferDate: '2026-11-28',
+    });
+    let allTransfers = await repos.transfers.getAll();
+    expect(calculateAccountAvailableBalanceMinor(jpyBank, [], allTransfers)).toBe(37500);
+    expect(calculateAccountAvailableBalanceMinor(jpyCash, [], allTransfers)).toBe(22500);
+
+    // 3-decimal currency (KWD) + credit card limit & over-limit purchase recovery
+    const kwdWallet = await repos.accounts.create({
+      name: 'KWD Wallet',
+      type: 'wallet',
+      currencyCode: 'KWD',
+      openingBalanceMinor: 250000, // 250.000 KWD
+    });
+    const kwdCard = await repos.accounts.create({
+      name: 'KWD Titanium',
+      type: 'credit_card',
+      currencyCode: 'KWD',
+      openingDebtMinor: 100000, // 100.000 KWD
+      creditLimitMinor: 150000, // 150.000 KWD
+    });
+    const initCardSummary = calculateAccountBalanceSummary(kwdCard, [], []);
+    expect(Math.max(0, (initCardSummary.creditLimitMinor ?? 0) - initCardSummary.debtMinor)).toBe(
+      50000,
+    );
+
+    // Purchase pushes debt to 170.000 (over limit -> available credit floors at 0)
+    await repos.transactions.create({
+      type: 'expense',
+      title: 'Hotel Booking',
+      amountMinor: 70000,
+      currencyCode: 'KWD',
+      accountId: kwdCard.id,
+      categoryId: 'cat-exp-travel',
+      categoryNameSnapshot: 'Travel',
+      paymentMethod: 'Card',
+      transactionDate: '2026-11-28',
+    });
+    const kwdTxs = await repos.transactions.getAll({ currencyCode: 'KWD' });
+    const overLimitSummary = calculateAccountBalanceSummary(kwdCard, kwdTxs, []);
+    expect(overLimitSummary.debtMinor).toBe(170000);
+    expect(Math.max(0, (overLimitSummary.creditLimitMinor ?? 0) - overLimitSummary.debtMinor)).toBe(
+      0,
+    );
+
+    // Wallet -> Card partial repayment (50.000 KWD) lowers debt to 120.000 -> available credit restores to 30.000
+    const kwdRepay = await repos.transfers.create({
+      kind: 'credit_card_repayment',
+      fromAccountId: kwdWallet.id,
+      toAccountId: kwdCard.id,
+      amountMinor: 50000,
+      currencyCode: 'KWD',
+      transferDate: '2026-11-29',
+    });
+    allTransfers = await repos.transfers.getAll();
+    const cardSummary = calculateAccountBalanceSummary(kwdCard, kwdTxs, allTransfers);
+    expect(cardSummary.debtMinor).toBe(120000);
+    expect(Math.max(0, (cardSummary.creditLimitMinor ?? 0) - cardSummary.debtMinor)).toBe(30000);
+    expect(calculateAccountAvailableBalanceMinor(kwdWallet, kwdTxs, allTransfers)).toBe(200000);
+
+    // Cross-user rejection when workspace is linked to user-owner-1
+    await repos.sync.updateSyncState({
+      linkedUserId: 'user-owner-1',
+      linkedUserEmail: 'owner@example.com',
+    });
+    await expectRejects(
+      repos.transfers.create({
+        kind: 'transfer',
+        fromAccountId: jpyBank.id,
+        toAccountId: jpyCash.id,
+        amountMinor: 1000,
+        currencyCode: 'JPY',
+        transferDate: '2026-11-29',
+        ownerUserId: 'user-attacker-2',
+      }),
+      /another user/i,
+    );
+    await expectRejects(
+      repos.transfers.update(kwdRepay.id, {
+        amountMinor: 60000,
+        ownerUserId: 'user-attacker-2',
+      }),
+      /another user/i,
+    );
+
+    // Repeated soft deletion is safe & idempotent
+    await repos.transfers.delete(kwdRepay.id);
+    await repos.transfers.delete(kwdRepay.id);
+    expect(await repos.transfers.getById(kwdRepay.id)).toBeNull();
+    allTransfers = await repos.transfers.getAll();
+    expect(calculateAccountAvailableBalanceMinor(kwdWallet, kwdTxs, allTransfers)).toBe(250000);
+    expect(calculateAccountBalanceSummary(kwdCard, kwdTxs, allTransfers).debtMinor).toBe(170000);
+
+    // LWW remote bundle ignores stale remote updates and applies newer remote tombstone
+    const liveTr = await repos.transfers.create({
+      kind: 'transfer',
+      fromAccountId: jpyCash.id,
+      toAccountId: jpyBank.id,
+      amountMinor: 2000,
+      currencyCode: 'JPY',
+      transferDate: '2026-11-29',
+      note: 'Local newer',
+    });
+    await repos.sync.applyRemoteBundle({
+      accounts: [],
+      categories: [],
+      paymentMethods: [],
+      tags: [],
+      budgets: [],
+      transactions: [],
+      transfers: [
+        {
+          ...liveTr,
+          amountMinor: 9999,
+          note: 'Stale remote',
+          updatedAt: '2000-01-01T00:00:00.000Z',
+          deletedAt: null,
+        },
+      ],
+      transactionTags: [],
+    });
+    expect((await repos.transfers.getById(liveTr.id))?.amountMinor).toBe(2000);
+
+    await repos.sync.applyRemoteBundle({
+      accounts: [],
+      categories: [],
+      paymentMethods: [],
+      tags: [],
+      budgets: [],
+      transactions: [],
+      transfers: [
+        {
+          ...liveTr,
+          updatedAt: '2099-01-01T00:00:00.000Z',
+          deletedAt: '2099-01-01T00:00:00.000Z',
+        },
+      ],
+      transactionTags: [],
+    });
+    expect(await repos.transfers.getById(liveTr.id)).toBeNull();
   });
 });

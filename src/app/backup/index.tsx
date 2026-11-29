@@ -28,7 +28,11 @@ export default function BackupScreen() {
   const appVersion = Constants.expoConfig?.version ?? '1.0.0';
 
   const settings = useAppStore((s) => s.settings);
+  const accounts = useAppStore((s) => s.accounts);
   const transactions = useAppStore((s) => s.transactions);
+  const transfers = useAppStore((s) => s.transfers);
+  const savingsPots = useAppStore((s) => s.savingsPots);
+  const savingsPotOperations = useAppStore((s) => s.savingsPotOperations);
   const categories = useAppStore((s) => s.categories);
   const tags = useAppStore((s) => s.tags);
   const paymentMethods = useAppStore((s) => s.paymentMethods);
@@ -86,7 +90,7 @@ export default function BackupScreen() {
       await addNotification({
         type: 'backup',
         title: 'Backup Created',
-        body: `Saved ${res.payload.transactions.length} transactions, ${res.payload.categories.length} categories, ${res.payload.tags?.length ?? 0} tags, and ${res.payload.budgets.length} budgets.`,
+        body: `Saved ${res.payload.accounts?.length ?? 0} accounts, ${res.payload.transactions.length} transactions, ${res.payload.transfers?.length ?? 0} transfers, ${res.payload.savingsPots?.length ?? 0} pots, and ${res.payload.budgets.length} budgets.`,
       });
       setStatusMessage(
         res.shared
@@ -170,7 +174,9 @@ export default function BackupScreen() {
           Local Records
         </Text>
         <Text style={[styles.bodyText, { color: theme.textSecondary }]}>
-          {transactions.length} transactions · {categories.length} categories ·{' '}
+          {accounts.length} accounts · {transactions.length} transactions ·{' '}
+          {transfers.length} transfers · {savingsPots.length} pots (
+          {savingsPotOperations.length} ops) · {categories.length} categories ·{' '}
           {tags.length} tags · {paymentMethods.length} methods ·{' '}
           {budgets.length} budgets
         </Text>
@@ -193,7 +199,7 @@ export default function BackupScreen() {
       <AppCard>
         <Text style={[styles.sectionTitle, { color: theme.text }]}>Backup Data</Text>
         <Text style={[styles.bodyText, { color: theme.textSecondary }]}>
-          Full JSON archive of transactions, categories, tags, methods, budgets, and settings.
+          Full JSON archive of accounts, transactions, transfers, savings pots, categories, tags, methods, budgets, and settings.
         </Text>
         <AppButton
           label="Backup Data"
@@ -231,9 +237,11 @@ export default function BackupScreen() {
                 settings.dateFormat,
               )}
               {'\n'}
+              {stagedBackup.payload.accounts?.length ?? 0} accounts ·{' '}
               {stagedBackup.payload.transactions.length} transactions ·{' '}
+              {stagedBackup.payload.transfers?.length ?? 0} transfers ·{' '}
+              {stagedBackup.payload.savingsPots?.length ?? 0} pots ·{' '}
               {stagedBackup.payload.categories.length} categories ·{' '}
-              {stagedBackup.payload.tags?.length ?? 0} tags ·{' '}
               {stagedBackup.payload.budgets.length} budgets
             </Text>
 

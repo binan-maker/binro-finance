@@ -2,12 +2,14 @@ import { isValidIsoCurrencyCode } from '@/constants/currencies';
 import type { SqlBindValue, SqlDatabaseAdapter } from '@/database/driver';
 import {
   calculateAccountAvailableBalanceMinor,
+  calculateAccountReservedInPotsMinor,
   calculateCreditCardDebtMinor,
 } from '@/services/calculations/financialCalculations';
 import type {
   AccountRow,
   CreateTransferInput,
   ITransferRepository,
+  SavingsPotOperationRow,
   TransactionRow,
   TransferFilters,
   TransferRow,
@@ -19,6 +21,7 @@ import { generateUUID } from '@/utils/uuid';
 
 import {
   mapAccountRow,
+  mapSavingsPotOperationRow,
   mapTransactionRow,
   mapTransferRow,
 } from './mappers';
@@ -57,10 +60,20 @@ export class SQLiteTransferRepository implements ITransferRepository {
       accountRow.id,
       accountRow.id,
     );
+    const hasPotOpsTable = await db.getFirstAsync<{ name: string }>(
+      "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'savings_pot_operations' LIMIT 1",
+    );
+    const potOpRows = hasPotOpsTable
+      ? await db.getAllAsync<SavingsPotOperationRow>(
+          'SELECT * FROM savings_pot_operations WHERE source_account_id = ? AND deleted_at IS NULL',
+          accountRow.id,
+        )
+      : [];
 
     const transactions = txRows.map((row) => mapTransactionRow(row, account.currencyCode));
     const transfers = trRows.map(mapTransferRow);
-    return { account, transactions, transfers };
+    const potOperations = potOpRows.map(mapSavingsPotOperationRow);
+    return { account, transactions, transfers, potOperations };
   }
 
   async getAll(filters?: TransferFilters): Promise<Transfer[]> {
@@ -197,7 +210,17 @@ export class SQLiteTransferRepository implements ITransferRepository {
         fromActivity.transactions,
         fromActivity.transfers,
       );
-      if (input.amountMinor > availableBalance) {
+      const reservedInPots = calculateAccountReservedInPotsMinor(
+        fromRow.id,
+        fromActivity.potOperations,
+      );
+      const unreservedBalance = availableBalance - reservedInPots;
+      if (input.amountMinor > unreservedBalance) {
+        if (reservedInPots > 0 && input.amountMinor <= availableBalance) {
+          throw new Error(
+            'Insufficient unreserved balance in source account. Release funds from a savings pot first.',
+          );
+        }
         throw new Error('Insufficient balance in source account for this transfer.');
       }
 
@@ -341,7 +364,17 @@ export class SQLiteTransferRepository implements ITransferRepository {
         fromActivity.transfers,
         id,
       );
-      if (nextAmountMinor > availableBalance) {
+      const reservedInPots = calculateAccountReservedInPotsMinor(
+        fromRow.id,
+        fromActivity.potOperations,
+      );
+      const unreservedBalance = availableBalance - reservedInPots;
+      if (nextAmountMinor > unreservedBalance) {
+        if (reservedInPots > 0 && nextAmountMinor <= availableBalance) {
+          throw new Error(
+            'Insufficient unreserved balance in source account. Release funds from a savings pot first.',
+          );
+        }
         throw new Error('Insufficient balance in source account for this transfer.');
       }
 
@@ -399,12 +432,15 @@ export class SQLiteTransferRepository implements ITransferRepository {
     const now = new Date().toISOString();
 
     await db.withTransactionAsync(async () => {
-      const existing = await db.getFirstAsync<Pick<TransferRow, 'id'>>(
-        'SELECT id FROM transfers WHERE id = ? AND deleted_at IS NULL LIMIT 1',
+      const existing = await db.getFirstAsync<Pick<TransferRow, 'id' | 'deleted_at'>>(
+        'SELECT id, deleted_at FROM transfers WHERE id = ? LIMIT 1',
         id,
       );
       if (!existing) {
         throw new Error('Transfer not found.');
+      }
+      if (existing.deleted_at !== null) {
+        return;
       }
 
       await db.runAsync(

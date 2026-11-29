@@ -27,7 +27,8 @@ import { Radius, Spacing } from '@/constants/theme';
 import { repositories } from '@/database/repositories';
 import { useTheme } from '@/hooks/use-theme';
 import {
-  calculateAccountAvailableBalanceMinor,
+  calculateAccountReservedInPotsMinor,
+  calculateAccountUnreservedBalanceMinor,
   calculateCreditCardDebtMinor,
 } from '@/services/calculations/financialCalculations';
 import { useAppStore } from '@/store/app-store';
@@ -52,6 +53,7 @@ export default function TransferDetailsScreen() {
   const accounts = useAppStore((s) => s.accounts);
   const transactions = useAppStore((s) => s.transactions);
   const transfers = useAppStore((s) => s.transfers);
+  const savingsPotOperations = useAppStore((s) => s.savingsPotOperations);
   const currencies = useAppStore((s) => s.currencies);
   const updateTransfer = useAppStore((s) => s.updateTransfer);
   const deleteTransfer = useAppStore((s) => s.deleteTransfer);
@@ -134,15 +136,24 @@ export default function TransferDetailsScreen() {
     [editDestCandidates, toAccountId],
   );
 
+  const editFromReservedMinor = useMemo(
+    () =>
+      editFromAccount
+        ? calculateAccountReservedInPotsMinor(editFromAccount.id, savingsPotOperations)
+        : 0,
+    [editFromAccount, savingsPotOperations],
+  );
+
   const preTransferSourceBalanceMinor = useMemo(() => {
     if (!loadedTransfer || !editFromAccount) return 0;
-    return calculateAccountAvailableBalanceMinor(
+    return calculateAccountUnreservedBalanceMinor(
       editFromAccount,
       transactions,
       transfers,
-      loadedTransfer.id,
+      savingsPotOperations,
+      { excludeTransferId: loadedTransfer.id },
     );
-  }, [loadedTransfer, editFromAccount, transactions, transfers]);
+  }, [loadedTransfer, editFromAccount, transactions, transfers, savingsPotOperations]);
 
   const preTransferCardDebtMinor = useMemo(() => {
     if (
@@ -340,7 +351,7 @@ export default function TransferDetailsScreen() {
                       {editFromAccount.isArchived ? ' (Archived)' : ''}
                     </Text>
                     <Text style={[styles.accountSub, { color: theme.textSecondary }]}>
-                      Pre-transfer available{' '}
+                      Pre-transfer transferable{' '}
                       {formatMoney(preTransferSourceBalanceMinor, loadedTransfer.currencyCode, {
                         catalog: currencies,
                       })}
@@ -354,6 +365,15 @@ export default function TransferDetailsScreen() {
                 </Text>
               )}
             </Pressable>
+            {editFromAccount && editFromReservedMinor > 0 ? (
+              <Text style={[styles.reservedNote, { color: theme.textSecondary }]}>
+                Reserved in pots:{' '}
+                {formatMoney(editFromReservedMinor, loadedTransfer.currencyCode, {
+                  catalog: currencies,
+                })}{' '}
+                (excluded from transferable funds)
+              </Text>
+            ) : null}
           </View>
 
           <View style={styles.fieldGroup}>
@@ -489,11 +509,16 @@ export default function TransferDetailsScreen() {
             <View style={styles.pickerList}>
               {editSourceCandidates.map((acc) => {
                 const selected = acc.id === fromAccountId;
-                const bal = calculateAccountAvailableBalanceMinor(
+                const reserved = calculateAccountReservedInPotsMinor(
+                  acc.id,
+                  savingsPotOperations,
+                );
+                const bal = calculateAccountUnreservedBalanceMinor(
                   acc,
                   transactions,
                   transfers,
-                  loadedTransfer.id,
+                  savingsPotOperations,
+                  { excludeTransferId: loadedTransfer.id },
                 );
                 return (
                   <Pressable
@@ -501,9 +526,10 @@ export default function TransferDetailsScreen() {
                     onPress={() => {
                       setFromAccountId(acc.id);
                       if (acc.id === toAccountId) {
-                        const fallbackDest = editDestCandidates.find(
-                          (d) => d.id !== acc.id,
-                        );
+                        const fallbackDest =
+                          editDestCandidates.find(
+                            (d) => d.id !== acc.id && !d.isArchived,
+                          ) ?? editDestCandidates.find((d) => d.id !== acc.id);
                         if (fallbackDest) setToAccountId(fallbackDest.id);
                       }
                       setSourcePickerOpen(false);
@@ -525,8 +551,13 @@ export default function TransferDetailsScreen() {
                         {acc.isArchived ? ' (Archived)' : ''}
                       </Text>
                       <Text style={[styles.accountSub, { color: theme.textSecondary }]}>
-                        {ACCOUNT_TYPE_LABELS[acc.type]} · Pre-transfer{' '}
+                        {ACCOUNT_TYPE_LABELS[acc.type]} · Pre-transfer transferable{' '}
                         {formatMoney(bal, acc.currencyCode, { catalog: currencies })}
+                        {reserved > 0
+                          ? ` · Reserved ${formatMoney(reserved, acc.currencyCode, {
+                              catalog: currencies,
+                            })}`
+                          : ''}
                       </Text>
                     </View>
                     {selected ? (
@@ -678,6 +709,8 @@ export default function TransferDetailsScreen() {
           label="Note"
           value={loadedTransfer.note ? loadedTransfer.note : 'No note added'}
         />
+        <View style={[styles.divider, { backgroundColor: theme.border }]} />
+        <DetailRow label="Status" value="Completed" />
         <View style={[styles.divider, { backgroundColor: theme.border }]} />
         <DetailRow
           label="Recorded"
@@ -850,5 +883,9 @@ const styles = StyleSheet.create({
     padding: Spacing.two + 2,
     borderRadius: Radius.md,
     borderWidth: 1,
+  },
+  reservedNote: {
+    fontSize: 12,
+    lineHeight: 16,
   },
 });

@@ -887,7 +887,7 @@ describe('V8 Stage 2: Transaction-Account Integration', () => {
     );
 
     const version = await runMigrations(v1Db);
-    expect(version).toBe(9);
+    expect(version).toBe(11);
 
     const upgradedRepos = createRepositories(async () => v1Db);
     const v1Tx = await upgradedRepos.transactions.getById('v1-keep-1');

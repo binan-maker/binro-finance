@@ -11,6 +11,7 @@ import type {
   CategoryType,
   DateFormatPreference,
   GenderOption,
+  SavingsPotOperationType,
   SyncEntityType,
   SyncStateSnapshot,
   ThemePreference,
@@ -57,12 +58,14 @@ export const ENTITY_PUSH_ORDER: readonly SyncEntityType[] = [
   'profile',
   'settings',
   'account',
+  'savings_pot',
   'category',
   'payment_method',
   'tag',
   'budget',
   'transaction',
   'transfer',
+  'savings_pot_operation',
   'transaction_tag',
 ];
 
@@ -397,6 +400,33 @@ async function pushOutboxForUser(userId: string): Promise<number> {
               }
             }
           }
+        } else if (entityType === 'savings_pot') {
+          const rows = group
+            .map((item) => snapshot.savingsPotsById.get(item.entity_id))
+            .filter((pot): pot is NonNullable<typeof pot> => Boolean(pot))
+            .map((pot) => ({
+              user_id: userId,
+              id: pot.id,
+              name: pot.name,
+              description: pot.description,
+              icon: pot.icon,
+              color: pot.color,
+              currency_code: pot.currencyCode,
+              target_amount_minor: pot.targetAmountMinor,
+              target_date: pot.targetDate,
+              linked_account_id: pot.linkedAccountId,
+              sort_order: pot.sortOrder,
+              is_archived: pot.isArchived,
+              deleted_at: pot.deletedAt,
+              created_at: pot.createdAt,
+              updated_at: pot.updatedAt,
+            }));
+          if (rows.length > 0) {
+            const { error } = await supabase
+              .from('savings_pots')
+              .upsert(rows, { onConflict: 'user_id,id' });
+            if (error) throw new Error(error.message);
+          }
         } else if (entityType === 'category') {
           const rows = [];
           for (const item of group) {
@@ -535,7 +565,52 @@ async function pushOutboxForUser(userId: string): Promise<number> {
             const { error } = await supabase
               .from('transactions')
               .upsert(rows, { onConflict: 'user_id,id' });
-            if (error) throw new Error(error.message);
+            if (error) {
+              // If remote trigger trg_transactions_pot_spend_guard blocked the transaction
+              // transition/deletion because the pending pot_op tombstone hasn't been pushed yet,
+              // push matching tombstoned savings_pot_operations first, then retry transactions upsert.
+              const txIdsInBatch = new Set(rows.map((r) => r.id));
+              const tombstoneOps = batch
+                .filter((item) => item.entity_type === 'savings_pot_operation')
+                .map((item) => snapshot.savingsPotOperationsById.get(item.entity_id))
+                .filter(
+                  (op): op is NonNullable<typeof op> =>
+                    Boolean(
+                      op &&
+                        op.deletedAt !== null &&
+                        op.transactionId &&
+                        txIdsInBatch.has(op.transactionId),
+                    ),
+                )
+                .map((op) => ({
+                  user_id: userId,
+                  id: op.id,
+                  operation_type: op.operationType,
+                  source_pot_id: op.sourcePotId,
+                  destination_pot_id: op.destinationPotId,
+                  source_account_id: op.sourceAccountId,
+                  transaction_id: op.transactionId ?? null,
+                  amount_minor: op.amountMinor,
+                  currency_code: op.currencyCode,
+                  operation_date: op.operationDate,
+                  note: op.note,
+                  deleted_at: op.deletedAt,
+                  created_at: op.createdAt,
+                  updated_at: op.updatedAt,
+                }));
+              if (tombstoneOps.length === 0) {
+                throw new Error(error.message);
+              }
+              const { error: tombstoneErr } = await supabase
+                .from('savings_pot_operations')
+                .upsert(tombstoneOps, { onConflict: 'user_id,id' });
+              if (tombstoneErr) throw new Error(tombstoneErr.message);
+
+              const { error: retryErr } = await supabase
+                .from('transactions')
+                .upsert(rows, { onConflict: 'user_id,id' });
+              if (retryErr) throw new Error(retryErr.message);
+            }
           }
         } else if (entityType === 'transfer') {
           const rows = group
@@ -558,6 +633,32 @@ async function pushOutboxForUser(userId: string): Promise<number> {
           if (rows.length > 0) {
             const { error } = await supabase
               .from('transfers')
+              .upsert(rows, { onConflict: 'user_id,id' });
+            if (error) throw new Error(error.message);
+          }
+        } else if (entityType === 'savings_pot_operation') {
+          const rows = group
+            .map((item) => snapshot.savingsPotOperationsById.get(item.entity_id))
+            .filter((op): op is NonNullable<typeof op> => Boolean(op))
+            .map((op) => ({
+              user_id: userId,
+              id: op.id,
+              operation_type: op.operationType,
+              source_pot_id: op.sourcePotId,
+              destination_pot_id: op.destinationPotId,
+              source_account_id: op.sourceAccountId,
+              transaction_id: op.transactionId ?? null,
+              amount_minor: op.amountMinor,
+              currency_code: op.currencyCode,
+              operation_date: op.operationDate,
+              note: op.note,
+              deleted_at: op.deletedAt,
+              created_at: op.createdAt,
+              updated_at: op.updatedAt,
+            }));
+          if (rows.length > 0) {
+            const { error } = await supabase
+              .from('savings_pot_operations')
               .upsert(rows, { onConflict: 'user_id,id' });
             if (error) throw new Error(error.message);
           }
@@ -746,7 +847,42 @@ interface RemoteTransferRow {
   server_updated_at: string;
 }
 
-function isMissingOptionalTransfersTableError(message: string): boolean {
+interface RemoteSavingsPotRow {
+  id: string;
+  name: string;
+  description: string | null;
+  icon: string | null;
+  color: string | null;
+  currency_code: string;
+  target_amount_minor: number | null;
+  target_date: string | null;
+  linked_account_id: string | null;
+  sort_order: number | null;
+  is_archived: boolean;
+  deleted_at: string | null;
+  created_at: string;
+  updated_at: string;
+  server_updated_at: string;
+}
+
+interface RemoteSavingsPotOperationRow {
+  id: string;
+  operation_type: SavingsPotOperationType;
+  source_pot_id: string | null;
+  destination_pot_id: string | null;
+  source_account_id: string;
+  transaction_id?: string | null;
+  amount_minor: number;
+  currency_code: string;
+  operation_date: string;
+  note: string | null;
+  deleted_at: string | null;
+  created_at: string;
+  updated_at: string;
+  server_updated_at: string;
+}
+
+function isMissingOptionalTableError(message: string): boolean {
   const lower = message.toLowerCase();
   return (
     lower.includes('does not exist') ||
@@ -820,11 +956,13 @@ async function pullRemoteForUser(
   const nextCursors = { ...syncState.cursors };
   const bundle: RemoteSyncPullBundle = {
     accounts: [],
+    savingsPots: [],
     categories: [],
     paymentMethods: [],
     tags: [],
     transactions: [],
     transfers: [],
+    savingsPotOperations: [],
     transactionTags: [],
     budgets: [],
   };
@@ -927,6 +1065,41 @@ async function pullRemoteForUser(
   }));
   if (accountPull.nextCursor) nextCursors.accounts = accountPull.nextCursor;
   pulledCount += accountPull.rows.length;
+
+  // 2c. savings_pots (must follow accounts and precede savings_pot_operations)
+  try {
+    const potPull = await fetchKeysetIdPages<RemoteSavingsPotRow>(
+      'savings_pots',
+      userId,
+      nextCursors.savings_pots,
+    );
+    bundle.savingsPots = potPull.rows.map((row) => ({
+      id: row.id,
+      name: row.name,
+      description: row.description ?? null,
+      icon: row.icon ?? 'wallet',
+      color: row.color ?? '#10B981',
+      currencyCode: row.currency_code,
+      targetAmountMinor:
+        row.target_amount_minor !== null && row.target_amount_minor !== undefined
+          ? Number(row.target_amount_minor)
+          : null,
+      targetDate: row.target_date ?? null,
+      linkedAccountId: row.linked_account_id ?? null,
+      sortOrder: Number(row.sort_order ?? 0),
+      isArchived: Boolean(row.is_archived),
+      deletedAt: row.deleted_at,
+      createdAt: row.created_at,
+      updatedAt: row.updated_at,
+    }));
+    if (potPull.nextCursor) nextCursors.savings_pots = potPull.nextCursor;
+    pulledCount += potPull.rows.length;
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : '';
+    if (!isMissingOptionalTableError(msg)) {
+      throw err;
+    }
+  }
 
   // 3. categories
   const catPull = await fetchKeysetIdPages<RemoteCategoryRow>(
@@ -1079,7 +1252,40 @@ async function pullRemoteForUser(
     pulledCount += transferPull.rows.length;
   } catch (err) {
     const msg = err instanceof Error ? err.message : '';
-    if (!isMissingOptionalTransfersTableError(msg)) {
+    if (!isMissingOptionalTableError(msg)) {
+      throw err;
+    }
+  }
+
+  // 7c. savings_pot_operations
+  try {
+    const potOpPull = await fetchKeysetIdPages<RemoteSavingsPotOperationRow>(
+      'savings_pot_operations',
+      userId,
+      nextCursors.savings_pot_operations,
+    );
+    bundle.savingsPotOperations = potOpPull.rows.map((row) => ({
+      id: row.id,
+      operationType: row.operation_type,
+      sourcePotId: row.source_pot_id ?? null,
+      destinationPotId: row.destination_pot_id ?? null,
+      sourceAccountId: row.source_account_id,
+      transactionId: row.transaction_id ?? null,
+      amountMinor: Number(row.amount_minor),
+      currencyCode: row.currency_code,
+      operationDate: row.operation_date,
+      note: row.note ?? null,
+      deletedAt: row.deleted_at,
+      createdAt: row.created_at,
+      updatedAt: row.updated_at,
+    }));
+    if (potOpPull.nextCursor) {
+      nextCursors.savings_pot_operations = potOpPull.nextCursor;
+    }
+    pulledCount += potOpPull.rows.length;
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : '';
+    if (!isMissingOptionalTableError(msg)) {
       throw err;
     }
   }

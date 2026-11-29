@@ -26,7 +26,10 @@ import { TransferRowItem } from '@/components/transactions/TransferRowItem';
 import { getCurrencyConfig } from '@/constants/currencies';
 import { Radius, Spacing } from '@/constants/theme';
 import { useTheme } from '@/hooks/use-theme';
-import { calculateAccountBalanceSummary } from '@/services/calculations/financialCalculations';
+import {
+  calculateAccountBalanceSummary,
+  calculateAccountReservationSummary,
+} from '@/services/calculations/financialCalculations';
 import { useAppStore } from '@/store/app-store';
 import type { AccountType } from '@/types/models';
 import {
@@ -86,6 +89,8 @@ export default function AccountDetailScreen() {
   const currencies = useAppStore((s) => s.currencies);
   const transactions = useAppStore((s) => s.transactions);
   const transfers = useAppStore((s) => s.transfers);
+  const savingsPots = useAppStore((s) => s.savingsPots);
+  const savingsPotOperations = useAppStore((s) => s.savingsPotOperations);
   const updateAccount = useAppStore((s) => s.updateAccount);
   const setDefaultAccount = useAppStore((s) => s.setDefaultAccount);
   const archiveAccount = useAppStore((s) => s.archiveAccount);
@@ -135,6 +140,28 @@ export default function AccountDetailScreen() {
     );
   }, [account, transfers]);
 
+  const reservationSummary = useMemo(
+    () =>
+      account && account.type !== 'credit_card'
+        ? calculateAccountReservationSummary(
+            account,
+            transactions,
+            transfers,
+            savingsPotOperations,
+            savingsPots,
+          )
+        : null,
+    [account, transactions, transfers, savingsPotOperations, savingsPots],
+  );
+
+  const hasPotLinksOrOps = useMemo(() => {
+    if (!account) return false;
+    return (
+      savingsPots.some((p) => p.linkedAccountId === account.id) ||
+      savingsPotOperations.some((op) => op.sourceAccountId === account.id)
+    );
+  }, [account, savingsPots, savingsPotOperations]);
+
   const categoryMap = useMemo(
     () => new Map(categories.map((c) => [c.id, c])),
     [categories],
@@ -142,6 +169,10 @@ export default function AccountDetailScreen() {
   const accountMap = useMemo(
     () => new Map(accounts.map((a) => [a.id, a])),
     [accounts],
+  );
+  const potMap = useMemo(
+    () => new Map(savingsPots.map((p) => [p.id, p])),
+    [savingsPots],
   );
 
   const otherActiveSameCurrency = useMemo(() => {
@@ -176,7 +207,8 @@ export default function AccountDetailScreen() {
   const canDelete =
     !account.isDefault &&
     summary.transactionCount === 0 &&
-    linkedTransfers.length === 0;
+    linkedTransfers.length === 0 &&
+    !hasPotLinksOrOps;
 
   const availableCreditMinor =
     isCard && summary.creditLimitMinor !== null
@@ -385,6 +417,23 @@ export default function AccountDetailScreen() {
                   fullWidth
                 />
               </View>
+              {!isCard ? (
+                <View style={styles.flex1}>
+                  <AppButton
+                    label="Allocate to Pot"
+                    variant="secondary"
+                    icon={
+                      <Ionicons
+                        name="wallet-outline"
+                        size={16}
+                        color={theme.text}
+                      />
+                    }
+                    onPress={() => router.push(`/pots/allocate?accountId=${account.id}`)}
+                    fullWidth
+                  />
+                </View>
+              ) : null}
             </View>
           ) : null}
           <View style={styles.footerRow}>
@@ -601,6 +650,43 @@ export default function AccountDetailScreen() {
             </View>
           </>
         ) : null}
+        {!isCard && reservationSummary ? (
+          <>
+            <View style={[styles.divider, { backgroundColor: theme.border }]} />
+            <View style={styles.detailRow}>
+              <Text style={[styles.detailLabel, { color: theme.textSecondary }]}>
+                Reserved in Pots
+              </Text>
+              <Text style={[styles.detailValue, { color: theme.text }]}>
+                {formatMoney(reservationSummary.reservedInPotsMinor, account.currencyCode, {
+                  catalog: currencies,
+                })}
+              </Text>
+            </View>
+            <View style={[styles.divider, { backgroundColor: theme.border }]} />
+            <View style={styles.detailRow}>
+              <Text style={[styles.detailLabel, { color: theme.textSecondary }]}>
+                Unreserved Available
+              </Text>
+              <Text
+                style={[
+                  styles.detailValue,
+                  {
+                    color:
+                      reservationSummary.unreservedAvailableMinor < 0
+                        ? theme.danger
+                        : theme.primary,
+                  },
+                ]}>
+                {formatMoney(
+                  reservationSummary.unreservedAvailableMinor,
+                  account.currencyCode,
+                  { catalog: currencies },
+                )}
+              </Text>
+            </View>
+          </>
+        ) : null}
         <View style={[styles.divider, { backgroundColor: theme.border }]} />
 
         <View style={styles.detailRow}>
@@ -615,6 +701,66 @@ export default function AccountDetailScreen() {
 
       {actionError ? (
         <Text style={[styles.errorText, { color: theme.danger }]}>{actionError}</Text>
+      ) : null}
+
+      {!isCard && reservationSummary ? (
+        <>
+          <View style={styles.sectionHeaderRow}>
+            <Text style={[styles.sectionTitle, { color: theme.text }]}>
+              Savings Pots Backing ({reservationSummary.potBreakdown.length})
+            </Text>
+            <Pressable onPress={() => router.push('/pots')} hitSlop={8}>
+              <Text style={[styles.sectionLinkText, { color: theme.primary }]}>
+                Manage Pots
+              </Text>
+            </Pressable>
+          </View>
+
+          {reservationSummary.potBreakdown.length === 0 ? (
+            <AppCard>
+              <Text style={[styles.emptyTxText, { color: theme.textSecondary }]}>
+                No funds reserved in savings pots on this account.
+              </Text>
+            </AppCard>
+          ) : (
+            <AppCard>
+              {reservationSummary.potBreakdown.map((item, idx) => (
+                <View key={item.potId}>
+                  {idx > 0 ? (
+                    <View style={[styles.divider, { backgroundColor: theme.border }]} />
+                  ) : null}
+                  <Pressable
+                    onPress={() => router.push(`/pots/${item.potId}`)}
+                    style={styles.potRow}>
+                    <View style={styles.potRowLeft}>
+                      <View
+                        style={[styles.potDot, { backgroundColor: item.potColor }]}
+                      />
+                      <Text
+                        style={[styles.potRowName, { color: theme.text }]}
+                        numberOfLines={1}>
+                        {item.potName}
+                        {item.isArchived ? ' (Archived)' : ''}
+                      </Text>
+                    </View>
+                    <View style={styles.potRowRight}>
+                      <Text style={[styles.detailValue, { color: theme.text }]}>
+                        {formatMoney(item.reservedMinor, account.currencyCode, {
+                          catalog: currencies,
+                        })}
+                      </Text>
+                      <Ionicons
+                        name="chevron-forward"
+                        size={16}
+                        color={theme.textMuted}
+                      />
+                    </View>
+                  </Pressable>
+                </View>
+              ))}
+            </AppCard>
+          )}
+        </>
       ) : null}
 
       <View style={styles.sectionHeaderRow}>
@@ -670,6 +816,9 @@ export default function AccountDetailScreen() {
               key={tx.id}
               transaction={tx}
               category={tx.categoryId ? categoryMap.get(tx.categoryId) : undefined}
+              potName={
+                tx.savingsPotId ? (potMap.get(tx.savingsPotId)?.name ?? null) : null
+              }
               catalog={currencies}
               subtitle={formatTransactionDateTimeRowLabel(
                 tx.transactionDate,
@@ -736,7 +885,9 @@ export default function AccountDetailScreen() {
                 {ACCOUNT_TYPES.map((item) => {
                   const selected = typeInput === item.type;
                   const crossesCardBoundary =
-                    (summary.transactionCount > 0 || linkedTransfers.length > 0) &&
+                    (summary.transactionCount > 0 ||
+                      linkedTransfers.length > 0 ||
+                      hasPotLinksOrOps) &&
                     (item.type === 'credit_card') !== (account.type === 'credit_card');
                   const lockedDefaultToCard =
                     account.isDefault && item.type === 'credit_card';
@@ -772,9 +923,9 @@ export default function AccountDetailScreen() {
                   );
                 })}
               </View>
-              {summary.transactionCount > 0 || linkedTransfers.length > 0 ? (
+              {summary.transactionCount > 0 || linkedTransfers.length > 0 || hasPotLinksOrOps ? (
                 <Text style={[styles.helperCaption, { color: theme.textMuted }]}>
-                  Switching between Asset and Credit Card types is locked once transactions or transfers exist.
+                  Switching between Asset and Credit Card types is locked once transactions, transfers, or savings pots reference this account.
                 </Text>
               ) : account.isDefault ? (
                 <Text style={[styles.helperCaption, { color: theme.textMuted }]}>
@@ -1106,6 +1257,39 @@ const styles = StyleSheet.create({
   sectionTitle: {
     fontSize: 16,
     fontWeight: '700',
+  },
+  sectionLinkText: {
+    fontSize: 13,
+    fontWeight: '600',
+  },
+  potRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: Spacing.two,
+    paddingVertical: Spacing.one + 2,
+  },
+  potRowLeft: {
+    flex: 1,
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: Spacing.two,
+    minWidth: 0,
+  },
+  potDot: {
+    width: 10,
+    height: 10,
+    borderRadius: 5,
+  },
+  potRowName: {
+    flex: 1,
+    fontSize: 14,
+    fontWeight: '600',
+  },
+  potRowRight: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: Spacing.one,
   },
   emptyTxText: {
     fontSize: 13,

@@ -24,7 +24,8 @@ import { getCurrencyConfig } from '@/constants/currencies';
 import { Radius, Spacing } from '@/constants/theme';
 import { useTheme } from '@/hooks/use-theme';
 import {
-  calculateAccountAvailableBalanceMinor,
+  calculateAccountReservedInPotsMinor,
+  calculateAccountUnreservedBalanceMinor,
   calculateCreditCardDebtMinor,
 } from '@/services/calculations/financialCalculations';
 import { useAppStore } from '@/store/app-store';
@@ -46,6 +47,7 @@ export default function CreditCardRepaymentScreen() {
   const accounts = useAppStore((s) => s.accounts);
   const transactions = useAppStore((s) => s.transactions);
   const transfers = useAppStore((s) => s.transfers);
+  const savingsPotOperations = useAppStore((s) => s.savingsPotOperations);
   const currencies = useAppStore((s) => s.currencies);
   const createTransfer = useAppStore((s) => s.createTransfer);
 
@@ -109,12 +111,25 @@ export default function CreditCardRepaymentScreen() {
     [selectedCard, transactions, transfers],
   );
 
+  const sourceReservedMinor = useMemo(
+    () =>
+      payFromAccount
+        ? calculateAccountReservedInPotsMinor(payFromAccount.id, savingsPotOperations)
+        : 0,
+    [payFromAccount, savingsPotOperations],
+  );
+
   const sourceAvailableMinor = useMemo(
     () =>
       payFromAccount
-        ? calculateAccountAvailableBalanceMinor(payFromAccount, transactions, transfers)
+        ? calculateAccountUnreservedBalanceMinor(
+            payFromAccount,
+            transactions,
+            transfers,
+            savingsPotOperations,
+          )
         : 0,
-    [payFromAccount, transactions, transfers],
+    [payFromAccount, transactions, transfers, savingsPotOperations],
   );
 
   const activeCurrency = selectedCard?.currencyCode ?? settings.currencyCode;
@@ -257,12 +272,24 @@ export default function CreditCardRepaymentScreen() {
                           catalog: currencies,
                         })}`
                       : 'No outstanding debt'}
+                    {selectedCard.creditLimitMinor
+                      ? ` · Avail. credit ${formatMoney(
+                          Math.max(0, selectedCard.creditLimitMinor - cardDebtMinor),
+                          activeCurrency,
+                          { catalog: currencies },
+                        )}`
+                      : ''}
                   </Text>
                 </View>
                 <Ionicons name="chevron-down" size={18} color={theme.textMuted} />
               </>
             ) : null}
           </Pressable>
+          {selectedCard && cardDebtMinor <= 0 ? (
+            <Text style={[styles.noteCaption, { color: theme.textSecondary }]}>
+              This card currently has no outstanding balance to repay.
+            </Text>
+          ) : null}
         </View>
 
         <View style={styles.fieldGroup}>
@@ -309,7 +336,7 @@ export default function CreditCardRepaymentScreen() {
                       {payFromAccount.name}
                     </Text>
                     <Text style={[styles.accountSub, { color: theme.textSecondary }]}>
-                      {ACCOUNT_TYPE_LABELS[payFromAccount.type]} · Available{' '}
+                      {ACCOUNT_TYPE_LABELS[payFromAccount.type]} · Transferable{' '}
                       {formatMoney(sourceAvailableMinor, activeCurrency, {
                         catalog: currencies,
                       })}
@@ -320,6 +347,27 @@ export default function CreditCardRepaymentScreen() {
               ) : null}
             </Pressable>
           )}
+          {payFromAccount && sourceReservedMinor > 0 ? (
+            <View style={styles.reservedHintRow}>
+              <Text style={[styles.noteCaption, { color: theme.textSecondary }]}>
+                Reserved in pots:{' '}
+                {formatMoney(sourceReservedMinor, activeCurrency, {
+                  catalog: currencies,
+                })}{' '}
+                · Transferable:{' '}
+                {formatMoney(sourceAvailableMinor, activeCurrency, {
+                  catalog: currencies,
+                })}
+              </Text>
+              <Pressable
+                onPress={() => router.push(`/pots/release?accountId=${payFromAccount.id}`)}
+                hitSlop={6}>
+                <Text style={[styles.reservedLinkText, { color: theme.primary }]}>
+                  Release Pot Funds
+                </Text>
+              </Pressable>
+            </View>
+          ) : null}
         </View>
       </AppCard>
 
@@ -472,6 +520,13 @@ export default function CreditCardRepaymentScreen() {
                     <Text style={[styles.accountSub, { color: theme.textSecondary }]}>
                       {card.currencyCode} · Debt{' '}
                       {formatMoney(debt, card.currencyCode, { catalog: currencies })}
+                      {card.creditLimitMinor
+                        ? ` · Avail. ${formatMoney(
+                            Math.max(0, card.creditLimitMinor - debt),
+                            card.currencyCode,
+                            { catalog: currencies },
+                          )}`
+                        : ''}
                     </Text>
                   </View>
                   {selected ? (
@@ -494,7 +549,16 @@ export default function CreditCardRepaymentScreen() {
           <View style={styles.pickerList}>
             {payFromCandidates.map((acc) => {
               const selected = acc.id === payFromAccount?.id;
-              const bal = calculateAccountAvailableBalanceMinor(acc, transactions, transfers);
+              const reserved = calculateAccountReservedInPotsMinor(
+                acc.id,
+                savingsPotOperations,
+              );
+              const bal = calculateAccountUnreservedBalanceMinor(
+                acc,
+                transactions,
+                transfers,
+                savingsPotOperations,
+              );
               return (
                 <Pressable
                   key={acc.id}
@@ -516,8 +580,13 @@ export default function CreditCardRepaymentScreen() {
                       {acc.name}
                     </Text>
                     <Text style={[styles.accountSub, { color: theme.textSecondary }]}>
-                      {ACCOUNT_TYPE_LABELS[acc.type]} · Available{' '}
+                      {ACCOUNT_TYPE_LABELS[acc.type]} · Transferable{' '}
                       {formatMoney(bal, acc.currencyCode, { catalog: currencies })}
+                      {reserved > 0
+                        ? ` · Reserved ${formatMoney(reserved, acc.currencyCode, {
+                            catalog: currencies,
+                          })}`
+                        : ''}
                     </Text>
                   </View>
                   {selected ? (
@@ -628,5 +697,17 @@ const styles = StyleSheet.create({
     padding: Spacing.two + 2,
     borderRadius: Radius.md,
     borderWidth: 1,
+  },
+  reservedHintRow: {
+    flexDirection: 'row',
+    flexWrap: 'wrap',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: Spacing.one,
+    paddingTop: 2,
+  },
+  reservedLinkText: {
+    fontSize: 12,
+    fontWeight: '700',
   },
 });

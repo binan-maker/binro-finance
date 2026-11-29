@@ -19,6 +19,7 @@ import {
   getDashboardPeriodRanges,
   getDistinctTransactionCurrencies,
   summarizeCurrencyAccounts,
+  summarizeCurrencyPots,
 } from '@/services/calculations/financialCalculations';
 import { useAppStore } from '@/store/app-store';
 import type { DashboardPeriod } from '@/types/reports';
@@ -48,6 +49,8 @@ export default function HomeScreen() {
   const currencies = useAppStore((s) => s.currencies);
   const transactions = useAppStore((s) => s.transactions);
   const transfers = useAppStore((s) => s.transfers);
+  const savingsPots = useAppStore((s) => s.savingsPots);
+  const savingsPotOperations = useAppStore((s) => s.savingsPotOperations);
   const notifications = useAppStore((s) => s.notifications);
   const authUser = useAppStore((s) => s.authUser);
   const authBusy = useAppStore((s) => s.authBusy);
@@ -92,6 +95,19 @@ export default function HomeScreen() {
   const accountSummary = useMemo(
     () => summarizeCurrencyAccounts(accounts, transactions, activeCurrencyCode, transfers),
     [accounts, transactions, activeCurrencyCode, transfers],
+  );
+
+  const potsSummary = useMemo(
+    () =>
+      summarizeCurrencyPots({
+        pots: savingsPots,
+        potOperations: savingsPotOperations,
+        accounts,
+        transactions,
+        transfers,
+        currencyCode: activeCurrencyCode,
+      }),
+    [savingsPots, savingsPotOperations, accounts, transactions, transfers, activeCurrencyCode],
   );
 
   const periodSummary = useMemo(
@@ -506,6 +522,45 @@ export default function HomeScreen() {
           compact
           maxLegendItems={5}
         />
+      </AppCard>
+
+      {/* Compact Virtual Savings Pots Summary */}
+      <AppCard>
+        <Pressable
+          onPress={() => router.push('/pots')}
+          accessibilityRole="button"
+          accessibilityLabel="Open Savings Pots"
+          style={({ pressed }) => [styles.budgetShortcutRow, pressed && styles.pressed]}>
+          <View style={styles.budgetShortcutLeft}>
+            <View
+              style={[
+                styles.budgetShortcutIcon,
+                { backgroundColor: theme.primarySoft },
+              ]}>
+              <Ionicons name="sparkles-outline" size={18} color={theme.primary} />
+            </View>
+            <View style={styles.budgetShortcutTextWrap}>
+              <Text style={[styles.budgetShortcutTitle, { color: theme.text }]}>
+                Savings Pots ({potsSummary.activePotCount})
+              </Text>
+              <Text
+                style={[styles.budgetShortcutSub, { color: theme.textSecondary }]}
+                numberOfLines={1}>
+                Reserved{' '}
+                {formatMoney(potsSummary.totalReservedMinor, activeCurrencyCode, {
+                  catalog: currencies,
+                })}{' '}
+                · Free{' '}
+                {formatMoney(
+                  potsSummary.totalUnreservedAssetsMinor,
+                  activeCurrencyCode,
+                  { catalog: currencies },
+                )}
+              </Text>
+            </View>
+          </View>
+          <Ionicons name="chevron-forward" size={18} color={theme.textMuted} />
+        </Pressable>
       </AppCard>
 
       {/* Optional Home Budget Shortcut (off by default, toggled in Settings -> Preferences) */}

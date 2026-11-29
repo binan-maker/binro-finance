@@ -108,7 +108,7 @@ describe('V6 Stage 1: Accounts Foundation (Migrations, Calculations, Repository,
     );
 
     const version = await runMigrations(v5Db);
-    expect(version).toBe(9);
+    expect(version).toBe(11);
 
     const v6Repos = createRepositories(async () => v5Db);
     const settings = await v6Repos.settings.get();
@@ -486,7 +486,7 @@ describe('V6 Stage 1: Accounts Foundation (Migrations, Calculations, Repository,
     });
 
     const exported = await repos.backup.exportAll('6.0.0');
-    expect(exported.schemaVersion).toBe(7);
+    expect(exported.schemaVersion).toBe(9);
     expect(exported.accounts?.length).toBe(3);
     expect(validateBackupPayload(exported).valid).toBe(true);
 
@@ -838,7 +838,7 @@ describe('V6 Stage 1: Accounts Foundation (Migrations, Calculations, Repository,
     );
 
     const upgradedVersion = await runMigrations(v6Db);
-    expect(upgradedVersion).toBe(9);
+    expect(upgradedVersion).toBe(11);
 
     const v7Repos = createRepositories(async () => v6Db);
     const repairedCard = await v7Repos.accounts.getById('bad-v6-card');

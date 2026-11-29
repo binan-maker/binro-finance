@@ -7,6 +7,7 @@ import { SQLiteCategoryRepository } from './categoryRepository';
 import { SQLiteCurrencyRepository } from './currencyRepository';
 import { SQLiteNotificationRepository } from './notificationRepository';
 import { SQLitePaymentMethodRepository } from './paymentMethodRepository';
+import { SQLiteSavingsPotRepository } from './savingsPotRepository';
 import { SQLiteSettingsRepository } from './settingsRepository';
 import { SQLiteSyncRepository } from './syncRepository';
 import { SQLiteTagRepository } from './tagRepository';
@@ -16,6 +17,7 @@ import { SQLiteTransferRepository } from './transferRepository';
 export function createRepositories(getDb: () => Promise<SqlDatabaseAdapter>) {
   return {
     accounts: new SQLiteAccountRepository(getDb),
+    savingsPots: new SQLiteSavingsPotRepository(getDb),
     transactions: new SQLiteTransactionRepository(getDb),
     transfers: new SQLiteTransferRepository(getDb),
     categories: new SQLiteCategoryRepository(getDb),
@@ -38,6 +40,7 @@ export {
   SQLiteCurrencyRepository,
   SQLiteNotificationRepository,
   SQLitePaymentMethodRepository,
+  SQLiteSavingsPotRepository,
   SQLiteSettingsRepository,
   SQLiteSyncRepository,
   SQLiteTagRepository,

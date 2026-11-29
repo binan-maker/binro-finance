@@ -1,4 +1,11 @@
-import type { Account, AccountType, TransactionType } from '@/types/models';
+import { calculatePotBalanceOnAccountMinor } from '@/services/calculations/financialCalculations';
+import type {
+  Account,
+  AccountType,
+  SavingsPot,
+  SavingsPotOperation,
+  TransactionType,
+} from '@/types/models';
 
 export const ACCOUNT_TYPE_LABELS: Record<AccountType, string> = {
   cash: 'Cash',
@@ -289,4 +296,126 @@ export function getEligibleCreditCardsForRepayment(
       return a.name.localeCompare(b.name);
     });
 }
+
+export function isAccountEligibleForPotBacking(
+  account: Account,
+  currencyCode: string,
+  options?: { allowArchivedAccountId?: string | null },
+): boolean {
+  const targetCurrency = normalizeAccountCurrencyCode(currencyCode);
+  if (!targetCurrency) return false;
+  if (account.type === 'credit_card') return false;
+  if (normalizeAccountCurrencyCode(account.currencyCode) !== targetCurrency) return false;
+  const isAllowedArchived =
+    Boolean(options?.allowArchivedAccountId) &&
+    account.id === options?.allowArchivedAccountId;
+  if (account.isArchived && !isAllowedArchived) return false;
+  return true;
+}
+
+export function getEligiblePotBackingAccounts(
+  accounts: readonly Account[],
+  currencyCode: string,
+  options?: { allowArchivedAccountId?: string | null },
+): Account[] {
+  return accounts
+    .filter((acc) => isAccountEligibleForPotBacking(acc, currencyCode, options))
+    .sort((a, b) => {
+      if (a.isArchived !== b.isArchived) return a.isArchived ? 1 : -1;
+      if (a.isSavingsAccount !== b.isSavingsAccount) return a.isSavingsAccount ? -1 : 1;
+      if (a.isDefault !== b.isDefault) return a.isDefault ? -1 : 1;
+      if (a.sortOrder !== b.sortOrder) return a.sortOrder - b.sortOrder;
+      return a.name.localeCompare(b.name);
+    });
+}
+
+export function getEligibleDestinationPotsForMove(
+  pots: readonly SavingsPot[],
+  sourcePot: SavingsPot | null,
+): SavingsPot[] {
+  if (!sourcePot) return [];
+  const targetCurrency = normalizeAccountCurrencyCode(sourcePot.currencyCode);
+  return pots
+    .filter(
+      (pot) =>
+        !pot.isArchived &&
+        pot.id !== sourcePot.id &&
+        normalizeAccountCurrencyCode(pot.currencyCode) === targetCurrency,
+    )
+    .sort((a, b) => {
+      if (a.sortOrder !== b.sortOrder) return a.sortOrder - b.sortOrder;
+      return a.name.localeCompare(b.name);
+    });
+}
+
+export interface EligiblePotForExpenseItem {
+  pot: SavingsPot;
+  availableOnAccountMinor: number;
+}
+
+export function getEligiblePotsForExpense(params: {
+  pots: readonly SavingsPot[];
+  potOperations: readonly SavingsPotOperation[];
+  account: Account | null;
+  currencyCode: string;
+  type: TransactionType;
+  allowArchivedPotId?: string | null;
+  excludeOperationId?: string | null;
+}): EligiblePotForExpenseItem[] {
+  const {
+    pots,
+    potOperations,
+    account,
+    currencyCode,
+    type,
+    allowArchivedPotId,
+    excludeOperationId,
+  } = params;
+
+  if (type !== 'expense' || !account || account.type === 'credit_card') {
+    return [];
+  }
+
+  const targetCurrency = normalizeAccountCurrencyCode(currencyCode);
+  if (
+    !targetCurrency ||
+    normalizeAccountCurrencyCode(account.currencyCode) !== targetCurrency
+  ) {
+    return [];
+  }
+
+  const eligible: EligiblePotForExpenseItem[] = [];
+  for (const pot of pots) {
+    if (normalizeAccountCurrencyCode(pot.currencyCode) !== targetCurrency) {
+      continue;
+    }
+    const isAllowedHistorical = Boolean(allowArchivedPotId) && pot.id === allowArchivedPotId;
+    if (pot.isArchived && !isAllowedHistorical) {
+      continue;
+    }
+    const availableOnAccountMinor = calculatePotBalanceOnAccountMinor(
+      pot.id,
+      account.id,
+      potOperations,
+      excludeOperationId,
+    );
+    if (availableOnAccountMinor <= 0) {
+      continue;
+    }
+    eligible.push({ pot, availableOnAccountMinor });
+  }
+
+  return eligible.sort((a, b) => {
+    const aPreferred = a.pot.linkedAccountId === account.id;
+    const bPreferred = b.pot.linkedAccountId === account.id;
+    if (aPreferred !== bPreferred) return aPreferred ? -1 : 1;
+    if (a.pot.isArchived !== b.pot.isArchived) return a.pot.isArchived ? 1 : -1;
+    if (b.availableOnAccountMinor !== a.availableOnAccountMinor) {
+      return b.availableOnAccountMinor - a.availableOnAccountMinor;
+    }
+    if (a.pot.sortOrder !== b.pot.sortOrder) return a.pot.sortOrder - b.pot.sortOrder;
+    return a.pot.name.localeCompare(b.pot.name);
+  });
+}
+
 

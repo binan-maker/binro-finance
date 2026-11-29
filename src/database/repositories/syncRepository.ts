@@ -16,6 +16,8 @@ import type {
   ISyncRepository,
   MediaSyncMapRow,
   PaymentMethodRow,
+  SavingsPotOperationRow,
+  SavingsPotRow,
   SyncOutboxRow,
   SyncStateRow,
   TagRow,
@@ -29,6 +31,8 @@ import type {
   Budget,
   Category,
   PaymentMethodRecord,
+  SavingsPot,
+  SavingsPotOperation,
   SyncEntityType,
   SyncOperationType,
   SyncStateSnapshot,
@@ -44,6 +48,8 @@ import {
   mapBudgetRow,
   mapCategoryRow,
   mapPaymentMethodRow,
+  mapSavingsPotOperationRow,
+  mapSavingsPotRow,
   mapSettingsRow,
   mapTagRow,
   mapTransactionRow,
@@ -83,11 +89,13 @@ export interface RemoteSyncPullBundle {
     updatedAt: string;
   } | null;
   accounts?: (Account & { deletedAt: string | null })[];
+  savingsPots?: (SavingsPot & { deletedAt: string | null })[];
   categories: (Category & { deletedAt: string | null })[];
   paymentMethods: (PaymentMethodRecord & { deletedAt: string | null })[];
   tags: (Tag & { deletedAt: string | null })[];
   transactions: (Omit<Transaction, 'tagIds'> & { deletedAt: string | null })[];
   transfers?: (Transfer & { deletedAt: string | null })[];
+  savingsPotOperations?: (SavingsPotOperation & { deletedAt: string | null })[];
   transactionTags: {
     transactionId: string;
     tagId: string;
@@ -338,11 +346,15 @@ export class SQLiteSyncRepository implements ISyncRepository {
       'SELECT * FROM app_settings WHERE id = 1 LIMIT 1',
     );
     const accounts = await db.getAllAsync<AccountRow>('SELECT * FROM accounts');
+    const savingsPots = await db.getAllAsync<SavingsPotRow>('SELECT * FROM savings_pots');
     const categories = await db.getAllAsync<CategoryRow>('SELECT * FROM categories');
     const pms = await db.getAllAsync<PaymentMethodRow>('SELECT * FROM payment_methods');
     const tags = await db.getAllAsync<TagRow>('SELECT * FROM tags');
     const transactions = await db.getAllAsync<TransactionRow>('SELECT * FROM transactions');
     const transfers = await db.getAllAsync<TransferRow>('SELECT * FROM transfers');
+    const savingsPotOperations = await db.getAllAsync<SavingsPotOperationRow>(
+      'SELECT * FROM savings_pot_operations',
+    );
     const txTags = await db.getAllAsync<TransactionTagRow>('SELECT * FROM transaction_tags');
     const budgets = await db.getAllAsync<BudgetRow>('SELECT * FROM budgets');
 
@@ -395,6 +407,15 @@ export class SQLiteSyncRepository implements ISyncRepository {
         );
       }
 
+      for (const pot of savingsPots) {
+        await enqueue(
+          'savings_pot',
+          pot.id,
+          pot.deleted_at ? 'delete' : 'upsert',
+          pot.deleted_at ?? pot.updated_at,
+        );
+      }
+
       // Root categories first, then child categories
       const orderedCats = [...categories].sort((a, b) => {
         if (!a.parent_id && b.parent_id) return -1;
@@ -419,6 +440,14 @@ export class SQLiteSyncRepository implements ISyncRepository {
       for (const tr of transfers) {
         await enqueue('transfer', tr.id, tr.deleted_at ? 'delete' : 'upsert', tr.deleted_at ?? tr.updated_at);
       }
+      for (const op of savingsPotOperations) {
+        await enqueue(
+          'savings_pot_operation',
+          op.id,
+          op.deleted_at ? 'delete' : 'upsert',
+          op.deleted_at ?? op.updated_at,
+        );
+      }
       for (const tt of txTags) {
         await enqueue(
           'transaction_tag',
@@ -433,11 +462,13 @@ export class SQLiteSyncRepository implements ISyncRepository {
   async getSnapshotForOutbox(items: readonly SyncOutboxRow[]): Promise<{
     settings: AppSettings | null;
     accountsById: Map<string, Account & { deletedAt: string | null }>;
+    savingsPotsById: Map<string, SavingsPot & { deletedAt: string | null }>;
     categoriesById: Map<string, Category & { deletedAt: string | null }>;
     paymentMethodsById: Map<string, PaymentMethodRecord & { deletedAt: string | null }>;
     tagsById: Map<string, Tag & { deletedAt: string | null }>;
     transactionsById: Map<string, Omit<Transaction, 'tagIds'> & { deletedAt: string | null }>;
     transfersById: Map<string, Transfer & { deletedAt: string | null }>;
+    savingsPotOperationsById: Map<string, SavingsPotOperation & { deletedAt: string | null }>;
     txTagsByKey: Map<string, { transactionId: string; tagId: string; deletedAt: string | null; updatedAt: string }>;
     budgetsById: Map<string, Budget & { deletedAt: string | null }>;
   }> {
@@ -449,11 +480,16 @@ export class SQLiteSyncRepository implements ISyncRepository {
     const fallbackCurrency = settings?.currencyCode ?? 'USD';
 
     const accountsById = new Map<string, Account & { deletedAt: string | null }>();
+    const savingsPotsById = new Map<string, SavingsPot & { deletedAt: string | null }>();
     const categoriesById = new Map<string, Category & { deletedAt: string | null }>();
     const paymentMethodsById = new Map<string, PaymentMethodRecord & { deletedAt: string | null }>();
     const tagsById = new Map<string, Tag & { deletedAt: string | null }>();
     const transactionsById = new Map<string, Omit<Transaction, 'tagIds'> & { deletedAt: string | null }>();
     const transfersById = new Map<string, Transfer & { deletedAt: string | null }>();
+    const savingsPotOperationsById = new Map<
+      string,
+      SavingsPotOperation & { deletedAt: string | null }
+    >();
     const txTagsByKey = new Map<
       string,
       { transactionId: string; tagId: string; deletedAt: string | null; updatedAt: string }
@@ -515,6 +551,35 @@ export class SQLiteSyncRepository implements ISyncRepository {
       }
     }
 
+    const potIds = items.filter((i) => i.entity_type === 'savings_pot').map((i) => i.entity_id);
+    if (potIds.length > 0) {
+      const ph = potIds.map(() => '?').join(', ');
+      const rows = await db.getAllAsync<SavingsPotRow>(
+        `SELECT * FROM savings_pots WHERE id IN (${ph})`,
+        ...potIds,
+      );
+      for (const r of rows) {
+        savingsPotsById.set(r.id, { ...mapSavingsPotRow(r), deletedAt: r.deleted_at ?? null });
+      }
+    }
+
+    const potOpIds = items
+      .filter((i) => i.entity_type === 'savings_pot_operation')
+      .map((i) => i.entity_id);
+    if (potOpIds.length > 0) {
+      const ph = potOpIds.map(() => '?').join(', ');
+      const rows = await db.getAllAsync<SavingsPotOperationRow>(
+        `SELECT * FROM savings_pot_operations WHERE id IN (${ph})`,
+        ...potOpIds,
+      );
+      for (const r of rows) {
+        savingsPotOperationsById.set(r.id, {
+          ...mapSavingsPotOperationRow(r),
+          deletedAt: r.deleted_at ?? null,
+        });
+      }
+    }
+
     const budgetIds = items.filter((i) => i.entity_type === 'budget').map((i) => i.entity_id);
     if (budgetIds.length > 0) {
       const ph = budgetIds.map(() => '?').join(', ');
@@ -546,11 +611,13 @@ export class SQLiteSyncRepository implements ISyncRepository {
     return {
       settings,
       accountsById,
+      savingsPotsById,
       categoriesById,
       paymentMethodsById,
       tagsById,
       transactionsById,
       transfersById,
+      savingsPotOperationsById,
       txTagsByKey,
       budgetsById,
     };
@@ -660,11 +727,32 @@ export class SQLiteSyncRepository implements ISyncRepository {
             acc.id,
           );
           if (nameConflict) {
-            const txCount = await db.getFirstAsync<{ cnt: number }>(
-              'SELECT COUNT(*) AS cnt FROM transactions WHERE account_id = ?',
-              nameConflict.id,
-            );
-            if (nameConflict.id.startsWith('acc-default-') && (txCount?.cnt ?? 0) === 0) {
+            const [txCount, trCount, potCount, potOpCount] = await Promise.all([
+              db.getFirstAsync<{ cnt: number }>(
+                'SELECT COUNT(*) AS cnt FROM transactions WHERE account_id = ?',
+                nameConflict.id,
+              ),
+              db.getFirstAsync<{ cnt: number }>(
+                'SELECT COUNT(*) AS cnt FROM transfers WHERE from_account_id = ? OR to_account_id = ?',
+                nameConflict.id,
+                nameConflict.id,
+              ),
+              db.getFirstAsync<{ cnt: number }>(
+                'SELECT COUNT(*) AS cnt FROM savings_pots WHERE linked_account_id = ?',
+                nameConflict.id,
+              ),
+              db.getFirstAsync<{ cnt: number }>(
+                'SELECT COUNT(*) AS cnt FROM savings_pot_operations WHERE source_account_id = ?',
+                nameConflict.id,
+              ),
+            ]);
+            if (
+              nameConflict.id.startsWith('acc-default-') &&
+              (txCount?.cnt ?? 0) === 0 &&
+              (trCount?.cnt ?? 0) === 0 &&
+              (potCount?.cnt ?? 0) === 0 &&
+              (potOpCount?.cnt ?? 0) === 0
+            ) {
               await db.runAsync('DELETE FROM accounts WHERE id = ?', nameConflict.id);
             } else {
               nextName = `${nextName.slice(0, 33)} (${acc.id.slice(0, 4)})`;
@@ -730,6 +818,84 @@ export class SQLiteSyncRepository implements ISyncRepository {
           acc.deletedAt,
           acc.createdAt,
           acc.updatedAt,
+        );
+      }
+
+      // Savings pots (depend on accounts, must precede savings_pot_operations)
+      for (const pot of bundle.savingsPots ?? []) {
+        const existing = await db.getFirstAsync<
+          Pick<SavingsPotRow, 'id' | 'updated_at' | 'deleted_at'>
+        >(
+          'SELECT id, updated_at, deleted_at FROM savings_pots WHERE id = ? LIMIT 1',
+          pot.id,
+        );
+        const existingStamp = existing ? (existing.deleted_at ?? existing.updated_at) : '';
+        const incomingStamp = pot.deletedAt ?? pot.updatedAt;
+        if (existing && existingStamp > incomingStamp) continue;
+
+        const normalizedCurrency = pot.currencyCode.trim().toUpperCase();
+        const trimmedName = pot.name.trim();
+        if (!trimmedName || normalizedCurrency.length !== 3) continue;
+
+        let resolvedLinkedAccountId: string | null = pot.linkedAccountId ?? null;
+        if (resolvedLinkedAccountId) {
+          const linkedAcc = await db.getFirstAsync<
+            Pick<AccountRow, 'id' | 'type' | 'currency_code' | 'deleted_at'>
+          >(
+            'SELECT id, type, currency_code, deleted_at FROM accounts WHERE id = ? LIMIT 1',
+            resolvedLinkedAccountId,
+          );
+          if (
+            !linkedAcc ||
+            linkedAcc.type === 'credit_card' ||
+            linkedAcc.currency_code.trim().toUpperCase() !== normalizedCurrency ||
+            (pot.deletedAt === null && linkedAcc.deleted_at !== null)
+          ) {
+            resolvedLinkedAccountId = null;
+          }
+        }
+
+        const safeTargetAmount =
+          pot.targetAmountMinor !== null &&
+          pot.targetAmountMinor !== undefined &&
+          Number.isSafeInteger(pot.targetAmountMinor) &&
+          pot.targetAmountMinor > 0
+            ? pot.targetAmountMinor
+            : null;
+
+        await db.runAsync(
+          `INSERT INTO savings_pots (
+            id, name, description, icon, color, currency_code,
+            target_amount_minor, target_date, linked_account_id,
+            sort_order, is_archived, deleted_at, created_at, updated_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          ON CONFLICT(id) DO UPDATE SET
+            name = excluded.name,
+            description = excluded.description,
+            icon = excluded.icon,
+            color = excluded.color,
+            currency_code = excluded.currency_code,
+            target_amount_minor = excluded.target_amount_minor,
+            target_date = excluded.target_date,
+            linked_account_id = excluded.linked_account_id,
+            sort_order = excluded.sort_order,
+            is_archived = excluded.is_archived,
+            deleted_at = excluded.deleted_at,
+            updated_at = excluded.updated_at`,
+          pot.id,
+          trimmedName,
+          pot.description ?? null,
+          pot.icon || 'wallet',
+          pot.color || '#10B981',
+          normalizedCurrency,
+          safeTargetAmount,
+          pot.targetDate ?? null,
+          resolvedLinkedAccountId,
+          pot.sortOrder ?? 0,
+          pot.isArchived ? 1 : 0,
+          pot.deletedAt,
+          pot.createdAt,
+          pot.updatedAt,
         );
       }
 
@@ -881,6 +1047,34 @@ export class SQLiteSyncRepository implements ISyncRepository {
         'SELECT currency_code FROM app_settings WHERE id = 1 LIMIT 1',
       );
       const primaryFallbackCurrency = settingsForFallback?.currency_code ?? DEFAULT_CURRENCY_CODE;
+
+      // Pre-pass: tombstone existing local savings_pot_operations deleted remotely BEFORE
+      // updating/deleting transactions so SQLite trg_tx_guard_active_pot_spend permits transitions
+      // (e.g., pot-funded expense converted to income, credit card, or soft-deleted on another device).
+      const preTombstonedOpIds = new Set<string>();
+      for (const op of bundle.savingsPotOperations ?? []) {
+        if (op.deletedAt === null) continue;
+        const existing = await db.getFirstAsync<
+          Pick<SavingsPotOperationRow, 'id' | 'updated_at' | 'deleted_at'>
+        >(
+          'SELECT id, updated_at, deleted_at FROM savings_pot_operations WHERE id = ? LIMIT 1',
+          op.id,
+        );
+        if (!existing) continue;
+        const existingStamp = existing.deleted_at ?? existing.updated_at;
+        const incomingStamp = op.deletedAt ?? op.updatedAt;
+        if (existingStamp > incomingStamp) continue;
+
+        await db.runAsync(
+          `UPDATE savings_pot_operations
+           SET deleted_at = ?, updated_at = ?
+           WHERE id = ?`,
+          op.deletedAt,
+          op.updatedAt,
+          op.id,
+        );
+        preTombstonedOpIds.add(op.id);
+      }
 
       for (const tx of bundle.transactions) {
         const existing = await db.getFirstAsync<Pick<TransactionRow, 'id' | 'updated_at' | 'deleted_at'>>(
@@ -1049,6 +1243,162 @@ export class SQLiteSyncRepository implements ISyncRepository {
           tr.updatedAt,
         );
       }
+
+      // Savings pot operations (must follow accounts, savings_pots, and transactions)
+      for (const op of bundle.savingsPotOperations ?? []) {
+        if (preTombstonedOpIds.has(op.id)) continue;
+
+        const existing = await db.getFirstAsync<
+          Pick<SavingsPotOperationRow, 'id' | 'updated_at' | 'deleted_at'>
+        >(
+          'SELECT id, updated_at, deleted_at FROM savings_pot_operations WHERE id = ? LIMIT 1',
+          op.id,
+        );
+        const existingStamp = existing ? (existing.deleted_at ?? existing.updated_at) : '';
+        const incomingStamp = op.deletedAt ?? op.updatedAt;
+        if (existing && existingStamp > incomingStamp) continue;
+
+        if (!Number.isSafeInteger(op.amountMinor) || op.amountMinor <= 0) continue;
+        const normalizedCurrency = op.currencyCode.trim().toUpperCase();
+        const opTxId = op.transactionId ? op.transactionId.trim() : null;
+
+        const validShape =
+          (op.operationType === 'allocation' &&
+            op.sourcePotId === null &&
+            Boolean(op.destinationPotId) &&
+            opTxId === null) ||
+          (op.operationType === 'release' &&
+            Boolean(op.sourcePotId) &&
+            op.destinationPotId === null &&
+            opTxId === null) ||
+          (op.operationType === 'pot_transfer' &&
+            Boolean(op.sourcePotId) &&
+            Boolean(op.destinationPotId) &&
+            op.sourcePotId !== op.destinationPotId &&
+            opTxId === null) ||
+          (op.operationType === 'expense_spend' &&
+            Boolean(op.sourcePotId) &&
+            op.destinationPotId === null &&
+            opTxId !== null &&
+            opTxId.length > 0);
+        if (!validShape) continue;
+
+        const acc = await db.getFirstAsync<
+          Pick<AccountRow, 'id' | 'type' | 'currency_code' | 'deleted_at'>
+        >(
+          'SELECT id, type, currency_code, deleted_at FROM accounts WHERE id = ? LIMIT 1',
+          op.sourceAccountId,
+        );
+        if (!acc || acc.type === 'credit_card') continue;
+        if (acc.currency_code.trim().toUpperCase() !== normalizedCurrency) continue;
+        if (op.deletedAt === null && acc.deleted_at !== null) continue;
+
+        if (op.sourcePotId) {
+          const srcPot = await db.getFirstAsync<
+            Pick<SavingsPotRow, 'id' | 'currency_code' | 'deleted_at'>
+          >(
+            'SELECT id, currency_code, deleted_at FROM savings_pots WHERE id = ? LIMIT 1',
+            op.sourcePotId,
+          );
+          if (!srcPot || srcPot.currency_code.trim().toUpperCase() !== normalizedCurrency) {
+            continue;
+          }
+          if (op.deletedAt === null && srcPot.deleted_at !== null) continue;
+        }
+
+        if (op.destinationPotId) {
+          const dstPot = await db.getFirstAsync<
+            Pick<SavingsPotRow, 'id' | 'currency_code' | 'deleted_at'>
+          >(
+            'SELECT id, currency_code, deleted_at FROM savings_pots WHERE id = ? LIMIT 1',
+            op.destinationPotId,
+          );
+          if (!dstPot || dstPot.currency_code.trim().toUpperCase() !== normalizedCurrency) {
+            continue;
+          }
+          if (op.deletedAt === null && dstPot.deleted_at !== null) continue;
+        }
+
+        if (op.operationType === 'expense_spend' && opTxId) {
+          const linkedTx = await db.getFirstAsync<
+            Pick<
+              TransactionRow,
+              'id' | 'type' | 'account_id' | 'amount_minor' | 'currency_code' | 'deleted_at'
+            >
+          >(
+            'SELECT id, type, account_id, amount_minor, currency_code, deleted_at FROM transactions WHERE id = ? LIMIT 1',
+            opTxId,
+          );
+          if (!linkedTx) continue;
+
+          if (op.deletedAt === null) {
+            if (
+              linkedTx.deleted_at !== null ||
+              linkedTx.type !== 'expense' ||
+              linkedTx.account_id !== op.sourceAccountId ||
+              linkedTx.amount_minor !== op.amountMinor ||
+              (linkedTx.currency_code ?? '').trim().toUpperCase() !== normalizedCurrency
+            ) {
+              continue;
+            }
+
+            // Resolve unique active transaction_id conflict across devices via LWW
+            const conflictingActive = await db.getFirstAsync<
+              Pick<SavingsPotOperationRow, 'id' | 'updated_at' | 'deleted_at'>
+            >(
+              'SELECT id, updated_at, deleted_at FROM savings_pot_operations WHERE transaction_id = ? AND deleted_at IS NULL AND id != ? LIMIT 1',
+              opTxId,
+              op.id,
+            );
+            if (conflictingActive) {
+              const conflictStamp = conflictingActive.deleted_at ?? conflictingActive.updated_at;
+              if (conflictStamp > incomingStamp) {
+                continue;
+              }
+              await db.runAsync(
+                `UPDATE savings_pot_operations
+                 SET deleted_at = ?, updated_at = ?
+                 WHERE id = ?`,
+                op.updatedAt,
+                op.updatedAt,
+                conflictingActive.id,
+              );
+            }
+          }
+        }
+
+        await db.runAsync(
+          `INSERT INTO savings_pot_operations (
+            id, operation_type, source_pot_id, destination_pot_id, source_account_id,
+            transaction_id, amount_minor, currency_code, operation_date, note, deleted_at, created_at, updated_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          ON CONFLICT(id) DO UPDATE SET
+            operation_type = excluded.operation_type,
+            source_pot_id = excluded.source_pot_id,
+            destination_pot_id = excluded.destination_pot_id,
+            source_account_id = excluded.source_account_id,
+            transaction_id = excluded.transaction_id,
+            amount_minor = excluded.amount_minor,
+            currency_code = excluded.currency_code,
+            operation_date = excluded.operation_date,
+            note = excluded.note,
+            deleted_at = excluded.deleted_at,
+            updated_at = excluded.updated_at`,
+          op.id,
+          op.operationType,
+          op.sourcePotId,
+          op.destinationPotId,
+          op.sourceAccountId,
+          op.operationType === 'expense_spend' ? opTxId : null,
+          op.amountMinor,
+          normalizedCurrency,
+          op.operationDate,
+          op.note,
+          op.deletedAt,
+          op.createdAt,
+          op.updatedAt,
+        );
+      }
     });
   }
 
@@ -1077,6 +1427,8 @@ export class SQLiteSyncRepository implements ISyncRepository {
     await db.withTransactionAsync(async () => {
       await db.runAsync('DELETE FROM sync_outbox');
       await db.runAsync('DELETE FROM media_sync_map');
+      await db.runAsync('DELETE FROM savings_pot_operations');
+      await db.runAsync('DELETE FROM savings_pots');
       await db.runAsync('DELETE FROM transaction_tags');
       await db.runAsync('DELETE FROM transfers');
       await db.runAsync('DELETE FROM transactions');
@@ -1234,6 +1586,16 @@ export class SQLiteSyncRepository implements ISyncRepository {
       'SELECT COUNT(*) AS cnt FROM transfers WHERE deleted_at IS NULL',
     );
     if ((transferCount?.cnt ?? 0) > 0) return true;
+
+    const potCount = await db.getFirstAsync<{ cnt: number }>(
+      'SELECT COUNT(*) AS cnt FROM savings_pots WHERE deleted_at IS NULL',
+    );
+    if ((potCount?.cnt ?? 0) > 0) return true;
+
+    const potOpCount = await db.getFirstAsync<{ cnt: number }>(
+      'SELECT COUNT(*) AS cnt FROM savings_pot_operations WHERE deleted_at IS NULL',
+    );
+    if ((potOpCount?.cnt ?? 0) > 0) return true;
 
     const budgetCount = await db.getFirstAsync<{ cnt: number }>(
       'SELECT COUNT(*) AS cnt FROM budgets WHERE deleted_at IS NULL',

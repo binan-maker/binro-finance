@@ -23,7 +23,11 @@ import { DatePickerField } from '@/components/forms/DatePickerField';
 import { getCurrencyConfig } from '@/constants/currencies';
 import { Radius, Spacing } from '@/constants/theme';
 import { useTheme } from '@/hooks/use-theme';
-import { calculateAccountAvailableBalanceMinor } from '@/services/calculations/financialCalculations';
+import {
+  calculateAccountAvailableBalanceMinor,
+  calculateAccountReservedInPotsMinor,
+  calculateAccountUnreservedBalanceMinor,
+} from '@/services/calculations/financialCalculations';
 import { useAppStore } from '@/store/app-store';
 import {
   ACCOUNT_TYPE_LABELS,
@@ -45,6 +49,7 @@ export default function NewTransferScreen() {
   const accounts = useAppStore((s) => s.accounts);
   const transactions = useAppStore((s) => s.transactions);
   const transfers = useAppStore((s) => s.transfers);
+  const savingsPotOperations = useAppStore((s) => s.savingsPotOperations);
   const currencies = useAppStore((s) => s.currencies);
   const createTransfer = useAppStore((s) => s.createTransfer);
 
@@ -109,12 +114,25 @@ export default function NewTransferScreen() {
   const activeCurrency = fromAccount?.currencyCode ?? settings.currencyCode;
   const currencyConfig = getCurrencyConfig(activeCurrency, currencies);
 
+  const fromReservedMinor = useMemo(
+    () =>
+      fromAccount
+        ? calculateAccountReservedInPotsMinor(fromAccount.id, savingsPotOperations)
+        : 0,
+    [fromAccount, savingsPotOperations],
+  );
+
   const fromAvailableMinor = useMemo(
     () =>
       fromAccount
-        ? calculateAccountAvailableBalanceMinor(fromAccount, transactions, transfers)
+        ? calculateAccountUnreservedBalanceMinor(
+            fromAccount,
+            transactions,
+            transfers,
+            savingsPotOperations,
+          )
         : 0,
-    [fromAccount, transactions, transfers],
+    [fromAccount, transactions, transfers, savingsPotOperations],
   );
 
   const toAvailableMinor = useMemo(
@@ -256,7 +274,7 @@ export default function NewTransferScreen() {
                     {fromAccount.name}
                   </Text>
                   <Text style={[styles.accountSub, { color: theme.textSecondary }]}>
-                    {ACCOUNT_TYPE_LABELS[fromAccount.type]} · Available{' '}
+                    {ACCOUNT_TYPE_LABELS[fromAccount.type]} · Transferable{' '}
                     {formatMoney(fromAvailableMinor, fromAccount.currencyCode, {
                       catalog: currencies,
                     })}
@@ -266,6 +284,27 @@ export default function NewTransferScreen() {
               </>
             ) : null}
           </Pressable>
+          {fromAccount && fromReservedMinor > 0 ? (
+            <View style={styles.reservedHintRow}>
+              <Text style={[styles.reservedHintText, { color: theme.textSecondary }]}>
+                Reserved in pots:{' '}
+                {formatMoney(fromReservedMinor, fromAccount.currencyCode, {
+                  catalog: currencies,
+                })}{' '}
+                · Transferable:{' '}
+                {formatMoney(fromAvailableMinor, fromAccount.currencyCode, {
+                  catalog: currencies,
+                })}
+              </Text>
+              <Pressable
+                onPress={() => router.push(`/pots/release?accountId=${fromAccount.id}`)}
+                hitSlop={6}>
+                <Text style={[styles.reservedLinkText, { color: theme.primary }]}>
+                  Release Pot Funds
+                </Text>
+              </Pressable>
+            </View>
+          ) : null}
         </View>
 
         <View style={styles.swapRow}>
@@ -429,7 +468,16 @@ export default function NewTransferScreen() {
           <View style={styles.pickerList}>
             {sourceCandidates.map((acc) => {
               const selected = acc.id === fromAccount?.id;
-              const bal = calculateAccountAvailableBalanceMinor(acc, transactions, transfers);
+              const reserved = calculateAccountReservedInPotsMinor(
+                acc.id,
+                savingsPotOperations,
+              );
+              const bal = calculateAccountUnreservedBalanceMinor(
+                acc,
+                transactions,
+                transfers,
+                savingsPotOperations,
+              );
               return (
                 <Pressable
                   key={acc.id}
@@ -447,8 +495,13 @@ export default function NewTransferScreen() {
                       {acc.name}
                     </Text>
                     <Text style={[styles.accountSub, { color: theme.textSecondary }]}>
-                      {ACCOUNT_TYPE_LABELS[acc.type]} · {acc.currencyCode} ·{' '}
+                      {ACCOUNT_TYPE_LABELS[acc.type]} · {acc.currencyCode} · Transferable{' '}
                       {formatMoney(bal, acc.currencyCode, { catalog: currencies })}
+                      {reserved > 0
+                        ? ` · Reserved ${formatMoney(reserved, acc.currencyCode, {
+                            catalog: currencies,
+                          })}`
+                        : ''}
                     </Text>
                   </View>
                   {selected ? (
@@ -623,5 +676,21 @@ const styles = StyleSheet.create({
     padding: Spacing.two + 2,
     borderRadius: Radius.md,
     borderWidth: 1,
+  },
+  reservedHintRow: {
+    flexDirection: 'row',
+    flexWrap: 'wrap',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: Spacing.one,
+    paddingTop: 2,
+  },
+  reservedHintText: {
+    fontSize: 12,
+    lineHeight: 16,
+  },
+  reservedLinkText: {
+    fontSize: 12,
+    fontWeight: '700',
   },
 });

@@ -13,6 +13,7 @@ interface TransactionRowItemProps {
   transaction: Transaction;
   category?: Category;
   account?: Account | null;
+  potName?: string | null;
   showAccountLabel?: boolean;
   catalog?: readonly CurrencyConfig[];
   subtitle?: string;
@@ -23,6 +24,7 @@ export function TransactionRowItem({
   transaction,
   category,
   account,
+  potName,
   showAccountLabel = false,
   catalog,
   subtitle,
@@ -36,11 +38,13 @@ export function TransactionRowItem({
   const accountDisplay = showAccountLabel
     ? resolveTransactionAccountDisplay(transaction.accountId, account)
     : null;
-  const subtitleText = accountDisplay
-    ? baseSubtitle
-      ? `${accountDisplay.displayName} · ${baseSubtitle}`
-      : accountDisplay.displayName
-    : baseSubtitle;
+  const subtitleText = [
+    accountDisplay ? accountDisplay.displayName : null,
+    potName ? `Pot: ${potName}` : null,
+    baseSubtitle || null,
+  ]
+    .filter(Boolean)
+    .join(' · ');
 
   return (
     <Pressable

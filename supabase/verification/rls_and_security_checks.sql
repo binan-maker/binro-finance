@@ -1,9 +1,10 @@
 -- ==============================================================================
 -- BinRo Finance — Security & RLS Verification Queries
 -- ==============================================================================
--- Run inside Supabase SQL Editor (after applying migrations 001..006) to verify
+-- Run inside Supabase SQL Editor (after applying migrations 001..010) to verify
 -- RLS enablement, storage bucket privacy, entitlement read-only locks, accounts
--- constraints/RLS, and analytics isolation.
+-- constraints/RLS, transfers integrity/RLS, savings pots & pot-spend integrity/RLS,
+-- and analytics isolation.
 -- ==============================================================================
 
 -- 1. Confirm RLS is enabled on every public table
@@ -68,3 +69,56 @@ WHERE conrelid IN ('public.accounts'::regclass, 'public.transactions'::regclass)
     OR conname = 'fk_transactions_account_same_user'
   )
 ORDER BY conname;
+
+-- 8. Confirm `public.transfers` constraints, same-user composite FKs, triggers, and owner-only RLS policies
+SELECT
+  conname,
+  pg_get_constraintdef(oid) AS definition
+FROM pg_constraint
+WHERE conrelid = 'public.transfers'::regclass
+  AND (
+    conname LIKE 'chk_transfers_%'
+    OR conname IN ('fk_transfers_from_account_same_user', 'fk_transfers_to_account_same_user')
+  )
+ORDER BY conname;
+
+SELECT
+  tgname,
+  tgenabled
+FROM pg_trigger
+WHERE tgrelid = 'public.transfers'::regclass
+  AND NOT tgisinternal
+ORDER BY tgname;
+
+-- 9. Confirm `public.savings_pots` and `public.savings_pot_operations` constraints, composite FKs, and triggers
+SELECT
+  conrelid::regclass AS table_name,
+  conname,
+  pg_get_constraintdef(oid) AS definition
+FROM pg_constraint
+WHERE conrelid IN ('public.savings_pots'::regclass, 'public.savings_pot_operations'::regclass)
+  AND contype IN ('p', 'f', 'c')
+ORDER BY conrelid::regclass::text, conname;
+
+SELECT
+  tgrelid::regclass AS table_name,
+  tgname,
+  tgenabled
+FROM pg_trigger
+WHERE tgrelid IN (
+  'public.savings_pots'::regclass,
+  'public.savings_pot_operations'::regclass,
+  'public.transactions'::regclass
+)
+  AND NOT tgisinternal
+ORDER BY tgrelid::regclass::text, tgname;
+
+-- 10. Confirm Stage 5 partial unique active transaction index on `savings_pot_operations`
+SELECT
+  indexname,
+  indexdef
+FROM pg_indexes
+WHERE schemaname = 'public'
+  AND tablename = 'savings_pot_operations'
+  AND indexname LIKE 'idx_savings_pot_ops_user_%'
+ORDER BY indexname;

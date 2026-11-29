@@ -6,6 +6,8 @@ import type {
   BudgetPeriod,
   Category,
   PaymentMethodRecord,
+  SavingsPot,
+  SavingsPotOperation,
   Tag,
   Transaction,
   TransactionType,
@@ -13,12 +15,15 @@ import type {
 } from '@/types/models';
 import type {
   AccountBalanceSummary,
+  AccountPotReservationItem,
+  AccountReservationSummary,
   BudgetHealthStatus,
   BudgetOverviewStats,
   BudgetProgress,
   CategoryBreakdownItem,
   ComparisonBucket,
   CurrencyAccountsSummary,
+  CurrencyPotsSummary,
   CurrencySummary,
   DailyTotalItem,
   DashboardPeriod,
@@ -26,8 +31,10 @@ import type {
   LargestExpenseInsight,
   PeriodComparison,
   PeriodSummary,
+  PotAccountBackingBreakdown,
   ReportAnalytics,
   ReportGranularity,
+  SavingsPotSummary,
   SpendingTrendPoint,
   SpendingTrendSeries,
   TransactionFilterState,
@@ -1599,4 +1606,395 @@ export function calculateBudgetOverviewStats(params: {
 
 export function getFullYearRange(year: number): { startDate: string; endDate: string } {
   return getYearRange(year);
+}
+
+/**
+ * Computes total reserved balance currently held in virtual savings pots for a given asset account.
+ * Internal pot-to-pot transfers move funds between pots without changing total reservations on the backing account.
+ */
+export function calculateAccountReservedInPotsMinor(
+  accountId: string,
+  potOperations: readonly SavingsPotOperation[],
+  excludeOperationId?: string | null,
+): number {
+  let net = 0;
+  for (const op of potOperations) {
+    if (excludeOperationId && op.id === excludeOperationId) continue;
+    if (op.sourceAccountId !== accountId) continue;
+    if (op.operationType === 'allocation') {
+      net += op.amountMinor;
+    } else if (op.operationType === 'release' || op.operationType === 'expense_spend') {
+      net -= op.amountMinor;
+    }
+  }
+  return Math.max(0, net);
+}
+
+/**
+ * Computes the unreserved (freely spendable / transferable) balance for an asset account:
+ * ledger asset balance minus active reservations held inside savings pots.
+ */
+export function calculateAccountUnreservedBalanceMinor(
+  account: Account,
+  transactions: readonly Transaction[],
+  transfers: readonly Transfer[] = [],
+  potOperations: readonly SavingsPotOperation[] = [],
+  options?: {
+    excludeTransferId?: string | null;
+    excludeOperationId?: string | null;
+  },
+): number {
+  if (account.type === 'credit_card') {
+    return 0;
+  }
+  const actualBalanceMinor = calculateAccountAvailableBalanceMinor(
+    account,
+    transactions,
+    transfers,
+    options?.excludeTransferId,
+  );
+  const reservedMinor = calculateAccountReservedInPotsMinor(
+    account.id,
+    potOperations,
+    options?.excludeOperationId,
+  );
+  return actualBalanceMinor - reservedMinor;
+}
+
+/**
+ * Computes the exact reserved balance of a specific savings pot backed by a specific asset account.
+ */
+export function calculatePotBalanceOnAccountMinor(
+  potId: string,
+  accountId: string,
+  potOperations: readonly SavingsPotOperation[],
+  excludeOperationId?: string | null,
+): number {
+  let net = 0;
+  for (const op of potOperations) {
+    if (excludeOperationId && op.id === excludeOperationId) continue;
+    if (op.sourceAccountId !== accountId) continue;
+    if (op.operationType === 'allocation' && op.destinationPotId === potId) {
+      net += op.amountMinor;
+    } else if (
+      (op.operationType === 'release' || op.operationType === 'expense_spend') &&
+      op.sourcePotId === potId
+    ) {
+      net -= op.amountMinor;
+    } else if (op.operationType === 'pot_transfer') {
+      if (op.sourcePotId === potId) {
+        net -= op.amountMinor;
+      } else if (op.destinationPotId === potId) {
+        net += op.amountMinor;
+      }
+    }
+  }
+  return Math.max(0, net);
+}
+
+export function calculatePotBalanceSummary(
+  pot: SavingsPot,
+  potOperations: readonly SavingsPotOperation[],
+  accounts: readonly Account[],
+): SavingsPotSummary {
+  const normalizedCurrency = pot.currencyCode.trim().toUpperCase();
+  const accountMap = new Map(accounts.map((a) => [a.id, a]));
+  const perAccountNet = new Map<string, number>();
+  let operationCount = 0;
+  let lastActivityDate: string | null = null;
+
+  for (const op of potOperations) {
+    if ((op.currencyCode || normalizedCurrency).trim().toUpperCase() !== normalizedCurrency) {
+      continue;
+    }
+
+    let delta = 0;
+    if (op.operationType === 'allocation' && op.destinationPotId === pot.id) {
+      delta = op.amountMinor;
+    } else if (
+      (op.operationType === 'release' || op.operationType === 'expense_spend') &&
+      op.sourcePotId === pot.id
+    ) {
+      delta = -op.amountMinor;
+    } else if (op.operationType === 'pot_transfer') {
+      if (op.sourcePotId === pot.id) {
+        delta = -op.amountMinor;
+      } else if (op.destinationPotId === pot.id) {
+        delta = op.amountMinor;
+      }
+    }
+
+    if (delta === 0) continue;
+    operationCount += 1;
+    if (!lastActivityDate || op.operationDate > lastActivityDate) {
+      lastActivityDate = op.operationDate;
+    }
+    perAccountNet.set(
+      op.sourceAccountId,
+      (perAccountNet.get(op.sourceAccountId) ?? 0) + delta,
+    );
+  }
+
+  const backingAccounts: PotAccountBackingBreakdown[] = [];
+  let currentBalanceMinor = 0;
+
+  for (const [accountId, amountMinor] of perAccountNet.entries()) {
+    if (amountMinor <= 0) continue;
+    currentBalanceMinor += amountMinor;
+    const acc = accountMap.get(accountId);
+    backingAccounts.push({
+      accountId,
+      accountName: acc?.name ?? 'Deleted Account',
+      accountType: acc?.type ?? 'cash',
+      isArchived: acc?.isArchived ?? true,
+      reservedMinor: amountMinor,
+    });
+  }
+
+  backingAccounts.sort((a, b) => {
+    if (b.reservedMinor !== a.reservedMinor) return b.reservedMinor - a.reservedMinor;
+    return a.accountName.localeCompare(b.accountName);
+  });
+
+  const targetAmountMinor =
+    pot.targetAmountMinor !== null && pot.targetAmountMinor > 0
+      ? pot.targetAmountMinor
+      : null;
+  const remainingToTargetMinor =
+    targetAmountMinor !== null ? Math.max(0, targetAmountMinor - currentBalanceMinor) : null;
+  const overTargetMinor =
+    targetAmountMinor !== null ? Math.max(0, currentBalanceMinor - targetAmountMinor) : 0;
+  const progressPercent =
+    targetAmountMinor !== null
+      ? Math.round((currentBalanceMinor / targetAmountMinor) * 1000) / 10
+      : 0;
+  const isGoalReached =
+    targetAmountMinor !== null && currentBalanceMinor >= targetAmountMinor;
+
+  return {
+    pot,
+    currencyCode: normalizedCurrency,
+    currentBalanceMinor,
+    targetAmountMinor,
+    remainingToTargetMinor,
+    overTargetMinor,
+    progressPercent,
+    isGoalReached,
+    backingAccounts,
+    operationCount,
+    lastActivityDate,
+  };
+}
+
+export function calculateAccountReservationSummary(
+  account: Account,
+  transactions: readonly Transaction[],
+  transfers: readonly Transfer[],
+  potOperations: readonly SavingsPotOperation[],
+  pots: readonly SavingsPot[],
+): AccountReservationSummary {
+  const actualBalanceMinor = calculateAccountAvailableBalanceMinor(
+    account,
+    transactions,
+    transfers,
+  );
+  if (account.type === 'credit_card') {
+    return {
+      accountId: account.id,
+      currencyCode: account.currencyCode.trim().toUpperCase(),
+      actualBalanceMinor: 0,
+      reservedInPotsMinor: 0,
+      unreservedAvailableMinor: 0,
+      potBreakdown: [],
+    };
+  }
+
+  const potMap = new Map(pots.map((p) => [p.id, p]));
+  const perPotNet = new Map<string, number>();
+
+  for (const op of potOperations) {
+    if (op.sourceAccountId !== account.id) continue;
+    if (op.operationType === 'allocation' && op.destinationPotId) {
+      perPotNet.set(
+        op.destinationPotId,
+        (perPotNet.get(op.destinationPotId) ?? 0) + op.amountMinor,
+      );
+    } else if (
+      (op.operationType === 'release' || op.operationType === 'expense_spend') &&
+      op.sourcePotId
+    ) {
+      perPotNet.set(
+        op.sourcePotId,
+        (perPotNet.get(op.sourcePotId) ?? 0) - op.amountMinor,
+      );
+    } else if (op.operationType === 'pot_transfer') {
+      if (op.sourcePotId) {
+        perPotNet.set(
+          op.sourcePotId,
+          (perPotNet.get(op.sourcePotId) ?? 0) - op.amountMinor,
+        );
+      }
+      if (op.destinationPotId) {
+        perPotNet.set(
+          op.destinationPotId,
+          (perPotNet.get(op.destinationPotId) ?? 0) + op.amountMinor,
+        );
+      }
+    }
+  }
+
+  const potBreakdown: AccountPotReservationItem[] = [];
+  let reservedInPotsMinor = 0;
+
+  for (const [potId, amountMinor] of perPotNet.entries()) {
+    if (amountMinor <= 0) continue;
+    reservedInPotsMinor += amountMinor;
+    const pot = potMap.get(potId);
+    potBreakdown.push({
+      potId,
+      potName: pot?.name ?? 'Savings Pot',
+      potIcon: pot?.icon ?? 'wallet',
+      potColor: pot?.color ?? '#10B981',
+      isArchived: pot?.isArchived ?? false,
+      reservedMinor: amountMinor,
+    });
+  }
+
+  potBreakdown.sort((a, b) => {
+    if (b.reservedMinor !== a.reservedMinor) return b.reservedMinor - a.reservedMinor;
+    return a.potName.localeCompare(b.potName);
+  });
+
+  return {
+    accountId: account.id,
+    currencyCode: account.currencyCode.trim().toUpperCase(),
+    actualBalanceMinor,
+    reservedInPotsMinor,
+    unreservedAvailableMinor: actualBalanceMinor - reservedInPotsMinor,
+    potBreakdown,
+  };
+}
+
+export function summarizeCurrencyPots(params: {
+  pots: readonly SavingsPot[];
+  potOperations: readonly SavingsPotOperation[];
+  accounts: readonly Account[];
+  transactions: readonly Transaction[];
+  transfers?: readonly Transfer[];
+  currencyCode: string;
+}): CurrencyPotsSummary {
+  const normalizedCurrency =
+    params.currencyCode.trim().toUpperCase() || DEFAULT_CURRENCY_CODE;
+  const scopedPots = params.pots.filter(
+    (p) => p.currencyCode.trim().toUpperCase() === normalizedCurrency,
+  );
+  const potSummaries = scopedPots.map((pot) =>
+    calculatePotBalanceSummary(pot, params.potOperations, params.accounts),
+  );
+
+  let totalReservedMinor = 0;
+  let activePotCount = 0;
+  let archivedPotCount = 0;
+
+  for (const item of potSummaries) {
+    totalReservedMinor += item.currentBalanceMinor;
+    if (item.pot.isArchived) {
+      archivedPotCount += 1;
+    } else {
+      activePotCount += 1;
+    }
+  }
+
+  let totalAssetsMinor = 0;
+  let totalUnreservedAssetsMinor = 0;
+  for (const acc of params.accounts) {
+    if (acc.currencyCode.trim().toUpperCase() !== normalizedCurrency) continue;
+    if (acc.type === 'credit_card') continue;
+    if (!acc.includeInNetWorth) continue;
+    const bal = calculateAccountAvailableBalanceMinor(
+      acc,
+      params.transactions,
+      params.transfers ?? [],
+    );
+    totalAssetsMinor += bal;
+    const reservedOnAcc = calculateAccountReservedInPotsMinor(acc.id, params.potOperations);
+    totalUnreservedAssetsMinor += bal - reservedOnAcc;
+  }
+
+  return {
+    currencyCode: normalizedCurrency,
+    pots: potSummaries,
+    totalReservedMinor,
+    totalAssetsMinor,
+    totalUnreservedAssetsMinor,
+    activePotCount,
+    archivedPotCount,
+  };
+}
+
+export function summarizePotsByCurrency(params: {
+  pots: readonly SavingsPot[];
+  potOperations: readonly SavingsPotOperation[];
+  accounts: readonly Account[];
+  transactions: readonly Transaction[];
+  transfers?: readonly Transfer[];
+  preferredCurrency?: string;
+}): CurrencyPotsSummary[] {
+  const normalizedPreferred = (
+    params.preferredCurrency ?? DEFAULT_CURRENCY_CODE
+  )
+    .trim()
+    .toUpperCase();
+  const currencySet = new Set<string>();
+  for (const pot of params.pots) {
+    if (pot.currencyCode) {
+      currencySet.add(pot.currencyCode.trim().toUpperCase());
+    }
+  }
+  for (const acc of params.accounts) {
+    if (!acc.isArchived && acc.type !== 'credit_card' && acc.currencyCode) {
+      currencySet.add(acc.currencyCode.trim().toUpperCase());
+    }
+  }
+  if (currencySet.size === 0 && normalizedPreferred) {
+    currencySet.add(normalizedPreferred);
+  }
+
+  return Array.from(currencySet)
+    .sort((a, b) => {
+      if (a === normalizedPreferred) return -1;
+      if (b === normalizedPreferred) return 1;
+      return a.localeCompare(b);
+    })
+    .map((currencyCode) =>
+      summarizeCurrencyPots({
+        ...params,
+        currencyCode,
+      }),
+    );
+}
+
+export function getExpenseSpendOperationForTransaction(
+  transactionId: string,
+  potOperations: readonly SavingsPotOperation[],
+): SavingsPotOperation | null {
+  return (
+    potOperations.find(
+      (op) =>
+        op.operationType === 'expense_spend' && op.transactionId === transactionId,
+    ) ?? null
+  );
+}
+
+export function calculatePotExpenseSpendTotalMinor(
+  potId: string,
+  potOperations: readonly SavingsPotOperation[],
+): number {
+  let total = 0;
+  for (const op of potOperations) {
+    if (op.operationType === 'expense_spend' && op.sourcePotId === potId) {
+      total += op.amountMinor;
+    }
+  }
+  return total;
 }

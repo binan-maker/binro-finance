@@ -61,6 +61,7 @@ export default function TransactionsScreen() {
 
   const settings = useAppStore((s) => s.settings);
   const accounts = useAppStore((s) => s.accounts);
+  const savingsPots = useAppStore((s) => s.savingsPots);
   const categories = useAppStore((s) => s.categories);
   const tags = useAppStore((s) => s.tags);
   const paymentMethods = useAppStore((s) => s.paymentMethods);
@@ -160,6 +161,10 @@ export default function TransactionsScreen() {
   const accountMap = useMemo(
     () => new Map(accounts.map((a) => [a.id, a])),
     [accounts],
+  );
+  const potMap = useMemo(
+    () => new Map(savingsPots.map((p) => [p.id, p])),
+    [savingsPots],
   );
 
   const activeFilterCount =
@@ -280,17 +285,84 @@ export default function TransactionsScreen() {
       byDate.set(tr.transferDate, existing);
     }
 
-    const allSections = Array.from(byDate.values());
-    if (
-      transactionFilters.sortBy === 'newest' ||
-      transactionFilters.sortBy === 'oldest'
-    ) {
-      allSections.sort((a, b) =>
-        transactionFilters.sortBy === 'oldest'
-          ? a.date.localeCompare(b.date)
-          : b.date.localeCompare(a.date),
+    const sortBy = transactionFilters.sortBy;
+    const isReminderItem = (
+      item: CombinedHistoryItem,
+    ): item is Extract<CombinedHistoryItem, { kind: 'signin_reminder' }> =>
+      item.kind === 'signin_reminder';
+
+    type FinancialHistoryItem = Exclude<
+      CombinedHistoryItem,
+      { kind: 'signin_reminder' }
+    >;
+
+    const getAmount = (item: FinancialHistoryItem): number =>
+      item.kind === 'transfer'
+        ? item.transfer.amountMinor
+        : item.transaction.amountMinor;
+
+    const getCreatedAt = (item: FinancialHistoryItem): string =>
+      item.kind === 'transfer'
+        ? item.transfer.createdAt
+        : item.transaction.createdAt;
+
+    const compareFinancialItems = (
+      a: FinancialHistoryItem,
+      b: FinancialHistoryItem,
+    ): number => {
+      if (sortBy === 'highest_amount') {
+        const diff = getAmount(b) - getAmount(a);
+        if (diff !== 0) return diff;
+      } else if (sortBy === 'lowest_amount') {
+        const diff = getAmount(a) - getAmount(b);
+        if (diff !== 0) return diff;
+      } else if (sortBy === 'oldest') {
+        const cmp = getCreatedAt(a).localeCompare(getCreatedAt(b));
+        if (cmp !== 0) return cmp;
+      }
+      return getCreatedAt(b).localeCompare(getCreatedAt(a));
+    };
+
+    const allSections = Array.from(byDate.values()).map((sec) => {
+      const reminderIdx = sec.data.findIndex(isReminderItem);
+      const reminderItem = reminderIdx >= 0 ? sec.data[reminderIdx] : null;
+      const financialItems = sec.data.filter(
+        (item): item is FinancialHistoryItem => !isReminderItem(item),
       );
-    }
+      financialItems.sort(compareFinancialItems);
+      const nextData: CombinedHistoryItem[] = [...financialItems];
+      if (reminderItem) {
+        const insertAt = Math.min(reminderIdx, nextData.length);
+        nextData.splice(insertAt, 0, reminderItem);
+      }
+      return {
+        ...sec,
+        data: nextData,
+      };
+    });
+
+    allSections.sort((a, b) => {
+      if (sortBy === 'oldest') {
+        return a.date.localeCompare(b.date);
+      }
+      if (sortBy === 'highest_amount' || sortBy === 'lowest_amount') {
+        const aAmounts = a.data
+          .filter((item): item is FinancialHistoryItem => !isReminderItem(item))
+          .map(getAmount);
+        const bAmounts = b.data
+          .filter((item): item is FinancialHistoryItem => !isReminderItem(item))
+          .map(getAmount);
+        if (aAmounts.length > 0 && bAmounts.length > 0) {
+          const metricDiff =
+            sortBy === 'highest_amount'
+              ? Math.max(...bAmounts) - Math.max(...aAmounts)
+              : Math.min(...aAmounts) - Math.min(...bAmounts);
+          if (metricDiff !== 0) return metricDiff;
+        }
+      }
+      return b.date.localeCompare(a.date);
+    });
+
     return allSections;
   }, [
     sectionsWithReminder,
@@ -525,6 +597,11 @@ export default function TransactionsScreen() {
                     transaction={tx}
                     category={tx.categoryId ? categoryMap.get(tx.categoryId) : undefined}
                     account={tx.accountId ? (accountMap.get(tx.accountId) ?? null) : null}
+                    potName={
+                      tx.savingsPotId
+                        ? (potMap.get(tx.savingsPotId)?.name ?? null)
+                        : null
+                    }
                     showAccountLabel
                     catalog={currencies}
                     onPress={() => router.push(`/transactions/${tx.id}`)}

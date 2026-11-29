@@ -15,6 +15,9 @@ import type {
   GenderOption,
   NotificationType,
   PaymentMethodRecord,
+  SavingsPot,
+  SavingsPotOperation,
+  SavingsPotOperationType,
   SyncEntityType,
   SyncOperationType,
   SyncStateSnapshot,
@@ -74,6 +77,39 @@ export interface TransferRow {
   amount_minor: number;
   currency_code: string;
   transfer_date: string;
+  note: string | null;
+  deleted_at?: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface SavingsPotRow {
+  id: string;
+  name: string;
+  description: string | null;
+  icon: string | null;
+  color: string | null;
+  currency_code: string;
+  target_amount_minor: number | null;
+  target_date: string | null;
+  linked_account_id: string | null;
+  sort_order: number | null;
+  is_archived: number | null;
+  deleted_at?: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface SavingsPotOperationRow {
+  id: string;
+  operation_type: SavingsPotOperationType;
+  source_pot_id: string | null;
+  destination_pot_id: string | null;
+  source_account_id: string;
+  transaction_id?: string | null;
+  amount_minor: number;
+  currency_code: string;
+  operation_date: string;
   note: string | null;
   deleted_at?: string | null;
   created_at: string;
@@ -265,6 +301,7 @@ export interface CreateTransactionInput {
   amountMinor: number;
   currencyCode: string;
   accountId?: string | null;
+  savingsPotId?: string | null;
   requireExplicitAccount?: boolean;
   ownerUserId?: string | null;
   categoryId: string | null;
@@ -282,6 +319,7 @@ export interface UpdateTransactionInput {
   amountMinor?: number;
   currencyCode?: string;
   accountId?: string | null;
+  savingsPotId?: string | null;
   ownerUserId?: string | null;
   categoryId?: string | null;
   categoryNameSnapshot?: string;
@@ -332,6 +370,78 @@ export interface UpdateTransferInput {
 export interface TransferFilters {
   kind?: TransferKind | 'all';
   accountId?: string;
+  currencyCode?: string;
+  startDate?: string;
+  endDate?: string;
+  limit?: number;
+  offset?: number;
+}
+
+export interface CreateSavingsPotInput {
+  id?: string;
+  name: string;
+  description?: string | null;
+  icon?: string;
+  color?: string;
+  currencyCode: string;
+  targetAmountMinor?: number | null;
+  targetDate?: string | null;
+  linkedAccountId?: string | null;
+  sortOrder?: number;
+}
+
+export interface UpdateSavingsPotInput {
+  name?: string;
+  description?: string | null;
+  icon?: string;
+  color?: string;
+  currencyCode?: string; // validated immutable once operations exist
+  targetAmountMinor?: number | null;
+  targetDate?: string | null;
+  linkedAccountId?: string | null;
+  isArchived?: boolean;
+  sortOrder?: number;
+}
+
+export interface AllocateToPotInput {
+  id?: string;
+  potId: string;
+  sourceAccountId: string;
+  amountMinor: number;
+  currencyCode: string;
+  operationDate: string;
+  note?: string | null;
+  ownerUserId?: string | null;
+}
+
+export interface ReleaseFromPotInput {
+  id?: string;
+  potId: string;
+  destinationAccountId: string;
+  amountMinor: number;
+  currencyCode: string;
+  operationDate: string;
+  note?: string | null;
+  ownerUserId?: string | null;
+}
+
+export interface TransferBetweenPotsInput {
+  id?: string;
+  sourcePotId: string;
+  destinationPotId: string;
+  sourceAccountId: string;
+  amountMinor: number;
+  currencyCode: string;
+  operationDate: string;
+  note?: string | null;
+  ownerUserId?: string | null;
+}
+
+export interface SavingsPotOperationFilters {
+  potId?: string;
+  accountId?: string;
+  transactionId?: string;
+  operationType?: SavingsPotOperationType | 'all';
   currencyCode?: string;
   startDate?: string;
   endDate?: string;
@@ -436,12 +546,14 @@ export interface BackupPayload {
   appVersion: string;
   settings: AppSettings;
   accounts?: Account[];
+  savingsPots?: SavingsPot[];
   categories: Category[];
   tags?: Tag[];
   paymentMethods?: PaymentMethodRecord[];
   budgets: Budget[];
   transactions: Transaction[];
   transfers?: Transfer[];
+  savingsPotOperations?: SavingsPotOperation[];
   notifications?: AppNotification[];
   mediaAssets?: Record<string, BackupMediaAsset>;
 }
@@ -449,8 +561,12 @@ export interface BackupPayload {
 export interface RestoreResult {
   accountsInserted?: number;
   accountsSkipped?: number;
+  savingsPotsInserted?: number;
+  savingsPotsSkipped?: number;
   transfersInserted?: number;
   transfersSkipped?: number;
+  savingsPotOperationsInserted?: number;
+  savingsPotOperationsSkipped?: number;
   categoriesInserted: number;
   categoriesSkipped: number;
   tagsInserted: number;
@@ -499,6 +615,21 @@ export interface ITransferRepository {
   create(input: CreateTransferInput): Promise<Transfer>;
   update(id: string, input: UpdateTransferInput): Promise<Transfer>;
   delete(id: string): Promise<void>;
+}
+
+export interface ISavingsPotRepository {
+  getAllPots(options?: { includeArchived?: boolean; currencyCode?: string }): Promise<SavingsPot[]>;
+  getPotById(id: string): Promise<SavingsPot | null>;
+  getAllOperations(filters?: SavingsPotOperationFilters): Promise<SavingsPotOperation[]>;
+  getOperationById(id: string): Promise<SavingsPotOperation | null>;
+  createPot(input: CreateSavingsPotInput): Promise<SavingsPot>;
+  updatePot(id: string, input: UpdateSavingsPotInput): Promise<SavingsPot>;
+  archivePot(id: string): Promise<SavingsPot>;
+  restorePot(id: string): Promise<SavingsPot>;
+  deletePot(id: string): Promise<void>;
+  allocate(input: AllocateToPotInput): Promise<SavingsPotOperation>;
+  release(input: ReleaseFromPotInput): Promise<SavingsPotOperation>;
+  transferBetweenPots(input: TransferBetweenPotsInput): Promise<SavingsPotOperation>;
 }
 
 export interface ICategoryRepository {

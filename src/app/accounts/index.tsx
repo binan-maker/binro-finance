@@ -23,7 +23,10 @@ import {
 import { getCurrencyConfig } from '@/constants/currencies';
 import { Radius, Spacing } from '@/constants/theme';
 import { useTheme } from '@/hooks/use-theme';
-import { summarizeAccountsByCurrency } from '@/services/calculations/financialCalculations';
+import {
+  calculateAccountReservedInPotsMinor,
+  summarizeAccountsByCurrency,
+} from '@/services/calculations/financialCalculations';
 import { useAppStore } from '@/store/app-store';
 import type { AccountType } from '@/types/models';
 import { formatMoney } from '@/utils/money';
@@ -83,6 +86,7 @@ export default function AccountsScreen() {
   const accounts = useAppStore((s) => s.accounts);
   const transactions = useAppStore((s) => s.transactions);
   const transfers = useAppStore((s) => s.transfers);
+  const savingsPotOperations = useAppStore((s) => s.savingsPotOperations);
   const currencies = useAppStore((s) => s.currencies);
   const setAccountDraftCurrency = useAppStore((s) => s.setAccountDraftCurrency);
   const createAccount = useAppStore((s) => s.createAccount);
@@ -425,6 +429,16 @@ export default function AccountsScreen() {
             fullWidth
           />
         </View>
+        <View style={styles.flex1}>
+          <AppButton
+            label="Pots"
+            variant="outline"
+            size="sm"
+            icon={<Ionicons name="sparkles-outline" size={16} color={theme.text} />}
+            onPress={() => router.push('/pots')}
+            fullWidth
+          />
+        </View>
       </View>
 
       <View style={styles.filterBar}>
@@ -460,6 +474,10 @@ export default function AccountsScreen() {
           {visibleAccounts.map((summary) => {
             const acc = summary.account;
             const isCard = acc.type === 'credit_card';
+            const reservedInPotsMinor = isCard
+              ? 0
+              : calculateAccountReservedInPotsMinor(acc.id, savingsPotOperations);
+            const unreservedMinor = summary.assetBalanceMinor - reservedInPotsMinor;
             const amountValue = isCard
               ? summary.creditSurplusMinor > 0
                 ? summary.creditSurplusMinor
@@ -580,7 +598,9 @@ export default function AccountsScreen() {
                                   { catalog: currencies },
                                 )}`
                               : 'Amount owed'
-                          : `${summary.transactionCount} tx${summary.transactionCount === 1 ? '' : 's'}`}
+                          : reservedInPotsMinor > 0
+                            ? `Pots ${formatMoney(reservedInPotsMinor, acc.currencyCode, { catalog: currencies })} · Free ${formatMoney(unreservedMinor, acc.currencyCode, { catalog: currencies })}`
+                            : `${summary.transactionCount} tx${summary.transactionCount === 1 ? '' : 's'}`}
                       </Text>
                     </View>
                   </View>

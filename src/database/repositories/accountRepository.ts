@@ -299,7 +299,17 @@ export class SQLiteAccountRepository implements IAccountRepository {
           normalized,
         );
         for (const row of untouchedPlaceholders) {
-          await db.runAsync('DELETE FROM accounts WHERE id = ?', row.id);
+          const potLinkRef = await db.getFirstAsync<{ cnt: number }>(
+            'SELECT COUNT(*) AS cnt FROM savings_pots WHERE linked_account_id = ?',
+            row.id,
+          );
+          const potOpRef = await db.getFirstAsync<{ cnt: number }>(
+            'SELECT COUNT(*) AS cnt FROM savings_pot_operations WHERE source_account_id = ?',
+            row.id,
+          );
+          if ((potLinkRef?.cnt ?? 0) === 0 && (potOpRef?.cnt ?? 0) === 0) {
+            await db.runAsync('DELETE FROM accounts WHERE id = ?', row.id);
+          }
         }
       }
     });
@@ -481,9 +491,22 @@ export class SQLiteAccountRepository implements IAccountRepository {
         id,
         id,
       );
-      if ((txRef?.cnt ?? 0) > 0 || (transferRef?.cnt ?? 0) > 0) {
+      const potLinkRef = await db.getFirstAsync<{ cnt: number }>(
+        'SELECT COUNT(*) AS cnt FROM savings_pots WHERE linked_account_id = ?',
+        id,
+      );
+      const potOpRef = await db.getFirstAsync<{ cnt: number }>(
+        'SELECT COUNT(*) AS cnt FROM savings_pot_operations WHERE source_account_id = ?',
+        id,
+      );
+      if (
+        (txRef?.cnt ?? 0) > 0 ||
+        (transferRef?.cnt ?? 0) > 0 ||
+        (potLinkRef?.cnt ?? 0) > 0 ||
+        (potOpRef?.cnt ?? 0) > 0
+      ) {
         throw new Error(
-          'Cannot switch between credit card and asset account types once transactions or transfers exist.',
+          'Cannot switch between credit card and asset account types once transactions, transfers, or savings pots reference this account.',
         );
       }
     }
@@ -790,9 +813,22 @@ export class SQLiteAccountRepository implements IAccountRepository {
       id,
       id,
     );
-    if ((txRef?.cnt ?? 0) > 0 || (transferRef?.cnt ?? 0) > 0) {
+    const potLinkRef = await db.getFirstAsync<{ cnt: number }>(
+      'SELECT COUNT(*) AS cnt FROM savings_pots WHERE linked_account_id = ?',
+      id,
+    );
+    const potOpRef = await db.getFirstAsync<{ cnt: number }>(
+      'SELECT COUNT(*) AS cnt FROM savings_pot_operations WHERE source_account_id = ?',
+      id,
+    );
+    if (
+      (txRef?.cnt ?? 0) > 0 ||
+      (transferRef?.cnt ?? 0) > 0 ||
+      (potLinkRef?.cnt ?? 0) > 0 ||
+      (potOpRef?.cnt ?? 0) > 0
+    ) {
       throw new Error(
-        'Accounts with transactions or transfers cannot be deleted. Archive this account instead.',
+        'Accounts with transactions, transfers, or savings pot activity cannot be deleted. Archive this account instead.',
       );
     }
 

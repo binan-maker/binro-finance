@@ -1,10 +1,13 @@
 import { DEFAULT_CURRENCY_CODE, isValidIsoCurrencyCode } from '@/constants/currencies';
 import type { SqlBindValue, SqlDatabaseAdapter } from '@/database/driver';
 import { ensureDefaultCashAccountRow } from '@/database/migrations/006_v6_accounts';
+import { calculatePotBalanceOnAccountMinor } from '@/services/calculations/financialCalculations';
 import type {
   AccountRow,
   CreateTransactionInput,
   ITransactionRepository,
+  SavingsPotOperationRow,
+  SavingsPotRow,
   TransactionFilters,
   TransactionRow,
   TransactionTagRow,
@@ -13,8 +16,9 @@ import type {
 import type { Transaction, TransactionType } from '@/types/models';
 import { generateUUID } from '@/utils/uuid';
 
-import { mapTransactionRow } from './mappers';
+import { mapSavingsPotOperationRow, mapTransactionRow } from './mappers';
 import { enqueueOutboxChangeIfLinked } from './syncRepository';
+import { runInSerializedTransaction } from './writeLock';
 
 export class SQLiteTransactionRepository implements ITransactionRepository {
   constructor(private readonly getDb: () => Promise<SqlDatabaseAdapter>) {}
@@ -143,15 +147,28 @@ export class SQLiteTransactionRepository implements ITransactionRepository {
     if (rows.length === 0) return [];
 
     const placeholders = rows.map(() => '?').join(', ');
-    const tagRows = await db.getAllAsync<TransactionTagRow>(
-      `SELECT tt.transaction_id, tt.tag_id
-       FROM transaction_tags tt
-       INNER JOIN tags tg ON tg.id = tt.tag_id
-       WHERE tt.transaction_id IN (${placeholders})
-         AND tt.deleted_at IS NULL
-         AND tg.deleted_at IS NULL`,
-      ...rows.map((r) => r.id),
-    );
+    const txIds = rows.map((r) => r.id);
+
+    const [tagRows, potSpendRows] = await Promise.all([
+      db.getAllAsync<TransactionTagRow>(
+        `SELECT tt.transaction_id, tt.tag_id
+         FROM transaction_tags tt
+         INNER JOIN tags tg ON tg.id = tt.tag_id
+         WHERE tt.transaction_id IN (${placeholders})
+           AND tt.deleted_at IS NULL
+           AND tg.deleted_at IS NULL`,
+        ...txIds,
+      ),
+      db.getAllAsync<{ transaction_id: string; source_pot_id: string }>(
+        `SELECT op.transaction_id, op.source_pot_id
+         FROM savings_pot_operations op
+         WHERE op.transaction_id IN (${placeholders})
+           AND op.operation_type = 'expense_spend'
+           AND op.deleted_at IS NULL
+           AND op.source_pot_id IS NOT NULL`,
+        ...txIds,
+      ),
+    ]);
 
     const tagsByTx = new Map<string, string[]>();
     for (const row of tagRows) {
@@ -160,8 +177,18 @@ export class SQLiteTransactionRepository implements ITransactionRepository {
       tagsByTx.set(row.transaction_id, existing);
     }
 
+    const potByTx = new Map<string, string>();
+    for (const row of potSpendRows) {
+      potByTx.set(row.transaction_id, row.source_pot_id);
+    }
+
     return rows.map((row) =>
-      mapTransactionRow(row, fallbackCurrency, tagsByTx.get(row.id) ?? []),
+      mapTransactionRow(
+        row,
+        fallbackCurrency,
+        tagsByTx.get(row.id) ?? [],
+        potByTx.get(row.id) ?? null,
+      ),
     );
   }
 
@@ -212,6 +239,94 @@ export class SQLiteTransactionRepository implements ITransactionRepository {
         operation: 'upsert',
         localUpdatedAt: now,
       });
+    }
+  }
+
+  private async assertPotCanFundExpense(
+    db: SqlDatabaseAdapter,
+    params: {
+      potId: string;
+      accountId: string;
+      transactionType: TransactionType;
+      currencyCode: string;
+      amountMinor: number;
+      existingOp?: SavingsPotOperationRow | null;
+      isUpdate?: boolean;
+    },
+  ): Promise<void> {
+    if (params.transactionType !== 'expense') {
+      throw new Error('Only expense transactions can be paid from a savings pot.');
+    }
+
+    const accRow = await db.getFirstAsync<
+      Pick<AccountRow, 'id' | 'type' | 'currency_code' | 'is_archived' | 'deleted_at'>
+    >(
+      'SELECT id, type, currency_code, is_archived, deleted_at FROM accounts WHERE id = ? LIMIT 1',
+      params.accountId,
+    );
+    if (!accRow || accRow.deleted_at !== null) {
+      throw new Error('Selected backing account was not found or has been deleted.');
+    }
+    if (accRow.type === 'credit_card') {
+      throw new Error('Credit card expenses cannot be paid from a savings pot.');
+    }
+    if (accRow.currency_code.trim().toUpperCase() !== params.currencyCode) {
+      throw new Error('Savings pot backing account currency must match transaction currency.');
+    }
+
+    const potRow = await db.getFirstAsync<
+      Pick<SavingsPotRow, 'id' | 'currency_code' | 'is_archived' | 'deleted_at'>
+    >(
+      'SELECT id, currency_code, is_archived, deleted_at FROM savings_pots WHERE id = ? LIMIT 1',
+      params.potId,
+    );
+    if (!potRow || potRow.deleted_at !== null) {
+      throw new Error('Selected savings pot was not found or has been deleted.');
+    }
+
+    const preservingExistingPot =
+      Boolean(params.isUpdate) &&
+      Boolean(params.existingOp) &&
+      params.existingOp!.source_pot_id === params.potId;
+
+    if (potRow.is_archived === 1) {
+      if (!preservingExistingPot) {
+        throw new Error('Cannot pay a new expense from an archived savings pot.');
+      }
+      if (
+        params.accountId !== params.existingOp!.source_account_id ||
+        params.amountMinor > params.existingOp!.amount_minor
+      ) {
+        throw new Error(
+          'Cannot increase the amount or switch accounts on an expense funded by an archived savings pot.',
+        );
+      }
+    }
+
+    if (potRow.currency_code.trim().toUpperCase() !== params.currencyCode) {
+      throw new Error('Savings pot currency must match the expense currency.');
+    }
+
+    const opRows = await db.getAllAsync<SavingsPotOperationRow>(
+      'SELECT * FROM savings_pot_operations WHERE source_account_id = ? AND deleted_at IS NULL',
+      params.accountId,
+    );
+    const availableOnAccount = calculatePotBalanceOnAccountMinor(
+      params.potId,
+      params.accountId,
+      opRows.map(mapSavingsPotOperationRow),
+      params.existingOp?.id ?? null,
+    );
+
+    if (availableOnAccount <= 0) {
+      throw new Error(
+        'Selected savings pot holds no reserved funds in the chosen backing account.',
+      );
+    }
+    if (params.amountMinor > availableOnAccount) {
+      throw new Error(
+        'Expense amount exceeds the reserved balance in the selected savings pot for this account.',
+      );
     }
   }
 
@@ -358,13 +473,18 @@ export class SQLiteTransactionRepository implements ITransactionRepository {
     if (!isValidIsoCurrencyCode(normalizedCurrency)) {
       throw new Error('Transaction currency code must be a valid 3-letter ISO code.');
     }
+    const requestedPotId = input.savingsPotId?.trim() ? input.savingsPotId.trim() : null;
+    if (requestedPotId && input.type !== 'expense') {
+      throw new Error('Only expense transactions can be paid from a savings pot.');
+    }
 
     const db = await this.getDb();
     const id = input.id ?? generateUUID();
     const now = new Date().toISOString();
     const fallbackCurrency = await this.getFallbackCurrency(db);
+    const trimmedNote = input.note?.trim() || null;
 
-    await db.withTransactionAsync(async () => {
+    await runInSerializedTransaction(db, async () => {
       const resolvedAccountId = await this.resolveTransactionAccountId(db, {
         currencyCode: normalizedCurrency,
         transactionType: input.type,
@@ -375,6 +495,17 @@ export class SQLiteTransactionRepository implements ITransactionRepository {
         fallbackCurrency,
         now,
       });
+
+      if (requestedPotId) {
+        await this.assertPotCanFundExpense(db, {
+          potId: requestedPotId,
+          accountId: resolvedAccountId,
+          transactionType: input.type,
+          currencyCode: normalizedCurrency,
+          amountMinor: input.amountMinor,
+          isUpdate: false,
+        });
+      }
 
       await db.runAsync(
         `INSERT INTO transactions (
@@ -392,7 +523,7 @@ export class SQLiteTransactionRepository implements ITransactionRepository {
         input.paymentMethodId ?? null,
         input.paymentMethod.trim() || 'Cash',
         input.transactionDate,
-        input.note?.trim() || null,
+        trimmedNote,
         now,
         now,
       );
@@ -407,6 +538,33 @@ export class SQLiteTransactionRepository implements ITransactionRepository {
       if (input.tagIds && input.tagIds.length > 0) {
         await this.replaceTransactionTags(db, id, input.tagIds, now);
       }
+
+      if (requestedPotId) {
+        const potOpId = generateUUID();
+        await db.runAsync(
+          `INSERT INTO savings_pot_operations (
+            id, operation_type, source_pot_id, destination_pot_id, source_account_id, transaction_id,
+            amount_minor, currency_code, operation_date, note, deleted_at, created_at, updated_at
+          ) VALUES (?, 'expense_spend', ?, NULL, ?, ?, ?, ?, ?, ?, NULL, ?, ?)`,
+          potOpId,
+          requestedPotId,
+          resolvedAccountId,
+          id,
+          input.amountMinor,
+          normalizedCurrency,
+          input.transactionDate,
+          trimmedNote,
+          now,
+          now,
+        );
+
+        await enqueueOutboxChangeIfLinked(db, {
+          entityType: 'savings_pot_operation',
+          entityId: potOpId,
+          operation: 'upsert',
+          localUpdatedAt: now,
+        });
+      }
     });
 
     const created = await this.getById(id);
@@ -417,33 +575,37 @@ export class SQLiteTransactionRepository implements ITransactionRepository {
   }
 
   async update(id: string, input: UpdateTransactionInput): Promise<Transaction> {
-    const existing = await this.getById(id);
-    if (!existing) {
-      throw new Error('Transaction not found.');
-    }
-
-    const nextAmount = input.amountMinor ?? existing.amountMinor;
-    if (!Number.isSafeInteger(nextAmount) || nextAmount <= 0) {
-      throw new Error('Transaction amount must be a positive integer in minor units.');
-    }
-    const nextTitle = (input.title ?? existing.title).trim();
-    if (!nextTitle) {
-      throw new Error('Transaction title cannot be empty.');
-    }
-    const nextDate = input.transactionDate ?? existing.transactionDate;
-    if (!/^\d{4}-\d{2}-\d{2}$/.test(nextDate)) {
-      throw new Error('Transaction date must be in YYYY-MM-DD format.');
-    }
-    const nextCurrency = (input.currencyCode ?? existing.currencyCode).trim().toUpperCase();
-    if (!isValidIsoCurrencyCode(nextCurrency)) {
-      throw new Error('Transaction currency code must be a valid 3-letter ISO code.');
-    }
-
     const db = await this.getDb();
     const now = new Date().toISOString();
     const fallbackCurrency = await this.getFallbackCurrency(db);
 
-    await db.withTransactionAsync(async () => {
+    await runInSerializedTransaction(db, async () => {
+      const existingRow = await db.getFirstAsync<TransactionRow>(
+        'SELECT * FROM transactions WHERE id = ? AND deleted_at IS NULL LIMIT 1',
+        id,
+      );
+      if (!existingRow) {
+        throw new Error('Transaction not found.');
+      }
+      const existing = mapTransactionRow(existingRow, fallbackCurrency);
+
+      const nextAmount = input.amountMinor ?? existing.amountMinor;
+      if (!Number.isSafeInteger(nextAmount) || nextAmount <= 0) {
+        throw new Error('Transaction amount must be a positive integer in minor units.');
+      }
+      const nextTitle = (input.title ?? existing.title).trim();
+      if (!nextTitle) {
+        throw new Error('Transaction title cannot be empty.');
+      }
+      const nextDate = input.transactionDate ?? existing.transactionDate;
+      if (!/^\d{4}-\d{2}-\d{2}$/.test(nextDate)) {
+        throw new Error('Transaction date must be in YYYY-MM-DD format.');
+      }
+      const nextCurrency = (input.currencyCode ?? existing.currencyCode).trim().toUpperCase();
+      if (!isValidIsoCurrencyCode(nextCurrency)) {
+        throw new Error('Transaction currency code must be a valid 3-letter ISO code.');
+      }
+
       const nextType = input.type ?? existing.type;
       let nextAccountId: string | null = existing.accountId ?? null;
 
@@ -482,6 +644,67 @@ export class SQLiteTransactionRepository implements ITransactionRepository {
         });
       }
 
+      const nextAccountRow = await db.getFirstAsync<Pick<AccountRow, 'id' | 'type'>>(
+        'SELECT id, type FROM accounts WHERE id = ? LIMIT 1',
+        nextAccountId,
+      );
+
+      const existingOp = await db.getFirstAsync<SavingsPotOperationRow>(
+        `SELECT * FROM savings_pot_operations
+         WHERE transaction_id = ?
+           AND operation_type = 'expense_spend'
+           AND deleted_at IS NULL
+         LIMIT 1`,
+        id,
+      );
+
+      let nextPotId: string | null = null;
+      if (input.savingsPotId === undefined) {
+        if (existingOp) {
+          if (nextType !== 'expense' || nextAccountRow?.type === 'credit_card') {
+            nextPotId = null;
+          } else {
+            nextPotId = existingOp.source_pot_id ?? null;
+          }
+        }
+      } else if (input.savingsPotId !== null && input.savingsPotId.trim().length > 0) {
+        nextPotId = input.savingsPotId.trim();
+      } else {
+        nextPotId = null;
+      }
+
+      if (nextPotId) {
+        await this.assertPotCanFundExpense(db, {
+          potId: nextPotId,
+          accountId: nextAccountId,
+          transactionType: nextType,
+          currencyCode: nextCurrency,
+          amountMinor: nextAmount,
+          existingOp,
+          isUpdate: true,
+        });
+      }
+
+      const nextNote =
+        input.note !== undefined ? input.note?.trim() || null : existing.note;
+
+      // Soft-delete existing active pot spend FIRST when clearing pot link or switching to income / credit card
+      // so trg_tx_guard_active_pot_spend permits converting type / account / currency cleanly.
+      if (existingOp && !nextPotId) {
+        await db.runAsync(
+          'UPDATE savings_pot_operations SET deleted_at = ?, updated_at = ? WHERE id = ? AND deleted_at IS NULL',
+          now,
+          now,
+          existingOp.id,
+        );
+        await enqueueOutboxChangeIfLinked(db, {
+          entityType: 'savings_pot_operation',
+          entityId: existingOp.id,
+          operation: 'delete',
+          localUpdatedAt: now,
+        });
+      }
+
       await db.runAsync(
         `UPDATE transactions
          SET type = ?,
@@ -507,7 +730,7 @@ export class SQLiteTransactionRepository implements ITransactionRepository {
         input.paymentMethodId !== undefined ? input.paymentMethodId : existing.paymentMethodId,
         (input.paymentMethod ?? existing.paymentMethod).trim() || 'Cash',
         nextDate,
-        input.note !== undefined ? input.note?.trim() || null : existing.note,
+        nextNote,
         now,
         id,
       );
@@ -522,6 +745,60 @@ export class SQLiteTransactionRepository implements ITransactionRepository {
       if (input.tagIds !== undefined) {
         await this.replaceTransactionTags(db, id, input.tagIds, now);
       }
+
+      if (nextPotId) {
+        if (existingOp) {
+          await db.runAsync(
+            `UPDATE savings_pot_operations
+             SET source_pot_id = ?,
+                 source_account_id = ?,
+                 amount_minor = ?,
+                 currency_code = ?,
+                 operation_date = ?,
+                 note = ?,
+                 updated_at = ?
+             WHERE id = ? AND deleted_at IS NULL`,
+            nextPotId,
+            nextAccountId,
+            nextAmount,
+            nextCurrency,
+            nextDate,
+            nextNote,
+            now,
+            existingOp.id,
+          );
+          await enqueueOutboxChangeIfLinked(db, {
+            entityType: 'savings_pot_operation',
+            entityId: existingOp.id,
+            operation: 'upsert',
+            localUpdatedAt: now,
+          });
+        } else {
+          const potOpId = generateUUID();
+          await db.runAsync(
+            `INSERT INTO savings_pot_operations (
+              id, operation_type, source_pot_id, destination_pot_id, source_account_id, transaction_id,
+              amount_minor, currency_code, operation_date, note, deleted_at, created_at, updated_at
+            ) VALUES (?, 'expense_spend', ?, NULL, ?, ?, ?, ?, ?, ?, NULL, ?, ?)`,
+            potOpId,
+            nextPotId,
+            nextAccountId,
+            id,
+            nextAmount,
+            nextCurrency,
+            nextDate,
+            nextNote,
+            now,
+            now,
+          );
+          await enqueueOutboxChangeIfLinked(db, {
+            entityType: 'savings_pot_operation',
+            entityId: potOpId,
+            operation: 'upsert',
+            localUpdatedAt: now,
+          });
+        }
+      }
     });
 
     const updated = await this.getById(id);
@@ -534,7 +811,40 @@ export class SQLiteTransactionRepository implements ITransactionRepository {
   async delete(id: string): Promise<void> {
     const db = await this.getDb();
     const now = new Date().toISOString();
-    await db.withTransactionAsync(async () => {
+
+    await runInSerializedTransaction(db, async () => {
+      const existingTx = await db.getFirstAsync<Pick<TransactionRow, 'id' | 'deleted_at'>>(
+        'SELECT id, deleted_at FROM transactions WHERE id = ? LIMIT 1',
+        id,
+      );
+      if (!existingTx || existingTx.deleted_at !== null) {
+        return;
+      }
+
+      const activePotOps = await db.getAllAsync<Pick<SavingsPotOperationRow, 'id'>>(
+        `SELECT id FROM savings_pot_operations
+         WHERE transaction_id = ? AND deleted_at IS NULL`,
+        id,
+      );
+      if (activePotOps.length > 0) {
+        await db.runAsync(
+          `UPDATE savings_pot_operations
+           SET deleted_at = ?, updated_at = ?
+           WHERE transaction_id = ? AND deleted_at IS NULL`,
+          now,
+          now,
+          id,
+        );
+        for (const op of activePotOps) {
+          await enqueueOutboxChangeIfLinked(db, {
+            entityType: 'savings_pot_operation',
+            entityId: op.id,
+            operation: 'delete',
+            localUpdatedAt: now,
+          });
+        }
+      }
+
       const existingLinks = await db.getAllAsync<Pick<TransactionTagRow, 'tag_id'>>(
         'SELECT tag_id FROM transaction_tags WHERE transaction_id = ? AND deleted_at IS NULL',
         id,
@@ -555,7 +865,7 @@ export class SQLiteTransactionRepository implements ITransactionRepository {
       }
 
       await db.runAsync(
-        'UPDATE transactions SET deleted_at = ?, updated_at = ? WHERE id = ?',
+        'UPDATE transactions SET deleted_at = ?, updated_at = ? WHERE id = ? AND deleted_at IS NULL',
         now,
         now,
         id,
@@ -569,3 +879,4 @@ export class SQLiteTransactionRepository implements ITransactionRepository {
     });
   }
 }
+
