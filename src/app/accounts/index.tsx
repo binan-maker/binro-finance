@@ -82,6 +82,7 @@ export default function AccountsScreen() {
   const settings = useAppStore((s) => s.settings);
   const accounts = useAppStore((s) => s.accounts);
   const transactions = useAppStore((s) => s.transactions);
+  const transfers = useAppStore((s) => s.transfers);
   const currencies = useAppStore((s) => s.currencies);
   const setAccountDraftCurrency = useAppStore((s) => s.setAccountDraftCurrency);
   const createAccount = useAppStore((s) => s.createAccount);
@@ -128,8 +129,14 @@ export default function AccountsScreen() {
   );
 
   const currencySummaries = useMemo(
-    () => summarizeAccountsByCurrency(accounts, transactions, settings.currencyCode),
-    [accounts, transactions, settings.currencyCode],
+    () =>
+      summarizeAccountsByCurrency(
+        accounts,
+        transactions,
+        settings.currencyCode,
+        transfers,
+      ),
+    [accounts, transactions, settings.currencyCode, transfers],
   );
 
   const activeCurrencySummary = useMemo(() => {
@@ -396,6 +403,29 @@ export default function AccountsScreen() {
           ) : null}
         </AppCard>
       ) : null}
+
+      <View style={styles.quickActionRow}>
+        <View style={styles.flex1}>
+          <AppButton
+            label="Transfer"
+            variant="outline"
+            size="sm"
+            icon={<Ionicons name="swap-horizontal-outline" size={16} color={theme.text} />}
+            onPress={() => router.push('/transfers/new')}
+            fullWidth
+          />
+        </View>
+        <View style={styles.flex1}>
+          <AppButton
+            label="Pay Card"
+            variant="outline"
+            size="sm"
+            icon={<Ionicons name="card-outline" size={16} color={theme.text} />}
+            onPress={() => router.push('/transfers/repay')}
+            fullWidth
+          />
+        </View>
+      </View>
 
       <View style={styles.filterBar}>
         <Pressable
@@ -881,6 +911,10 @@ const styles = StyleSheet.create({
   metricValue: {
     fontSize: 15,
     fontWeight: '700',
+  },
+  quickActionRow: {
+    flexDirection: 'row',
+    gap: Spacing.two,
   },
   filterBar: {
     flexDirection: 'row',

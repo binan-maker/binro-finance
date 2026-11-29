@@ -16,4 +16,5 @@ export {
   SQLiteSettingsRepository,
   SQLiteTagRepository,
   SQLiteTransactionRepository,
+  SQLiteTransferRepository,
 } from './factory';

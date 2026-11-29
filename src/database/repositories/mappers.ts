@@ -11,6 +11,7 @@ import type {
   SyncStateRow,
   TagRow,
   TransactionRow,
+  TransferRow,
 } from '@/types/database';
 import type {
   Account,
@@ -22,6 +23,7 @@ import type {
   SyncStateSnapshot,
   Tag,
   Transaction,
+  Transfer,
   UserEntitlement,
 } from '@/types/models';
 
@@ -44,6 +46,21 @@ export function mapTransactionRow(
     tagIds,
     transactionDate: row.transaction_date,
     note: row.note,
+    createdAt: row.created_at,
+    updatedAt: row.updated_at,
+  };
+}
+
+export function mapTransferRow(row: TransferRow): Transfer {
+  return {
+    id: row.id,
+    kind: row.kind,
+    fromAccountId: row.from_account_id,
+    toAccountId: row.to_account_id,
+    amountMinor: row.amount_minor,
+    currencyCode: row.currency_code.trim().toUpperCase(),
+    transferDate: row.transfer_date,
+    note: row.note ?? null,
     createdAt: row.created_at,
     updatedAt: row.updated_at,
   };

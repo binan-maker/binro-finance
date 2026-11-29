@@ -4,7 +4,7 @@ import {
   isLocalRelativeImagePath,
 } from '@/services/images/mediaPathUtils';
 import type { BackupPayload } from '@/types/database';
-import type { GenderOption, TransactionType } from '@/types/models';
+import type { GenderOption, TransactionType, TransferKind } from '@/types/models';
 
 import { isValidISODate } from './date';
 import { parseMajorToMinor } from './money';
@@ -53,6 +53,8 @@ export function validateTransactionInput(params: {
   title: string;
   rawAmount: string;
   currencyCode: string;
+  accountId?: string | null;
+  requireAccount?: boolean;
   categoryId: string | null;
   transactionDate: string;
   paymentMethod: string;
@@ -77,6 +79,13 @@ export function validateTransactionInput(params: {
   );
   if (!amountResult.valid || amountResult.value === undefined) {
     return { valid: false, error: amountResult.error };
+  }
+
+  if (
+    (params.requireAccount || params.accountId !== undefined) &&
+    (!params.accountId || !params.accountId.trim())
+  ) {
+    return { valid: false, error: 'Please select an eligible account.' };
   }
 
   if (!params.categoryId) {
@@ -144,6 +153,72 @@ export function validateAccountName(name: string): ValidationResult<string> {
   return { valid: true, value: trimmed };
 }
 
+export function validateTransferInput(params: {
+  kind: TransferKind;
+  fromAccountId: string | null;
+  toAccountId: string | null;
+  rawAmount: string;
+  currencyCode: string;
+  transferDate: string;
+  availableSourceBalanceMinor?: number;
+  outstandingCardDebtMinor?: number;
+  catalog?: readonly CurrencyConfig[];
+}): ValidationResult<{ amountMinor: number }> {
+  if (!params.fromAccountId || !params.fromAccountId.trim()) {
+    return { valid: false, error: 'Please select a source account.' };
+  }
+  if (!params.toAccountId || !params.toAccountId.trim()) {
+    return {
+      valid: false,
+      error:
+        params.kind === 'credit_card_repayment'
+          ? 'Please select a credit card to repay.'
+          : 'Please select a destination account.',
+    };
+  }
+  if (params.fromAccountId === params.toAccountId) {
+    return { valid: false, error: 'Source and destination accounts must be different.' };
+  }
+  if (!isValidIsoCurrencyCode(params.currencyCode)) {
+    return { valid: false, error: 'Please select a valid currency.' };
+  }
+  const amountResult = validatePositiveAmountInput(
+    params.rawAmount,
+    params.currencyCode,
+    params.catalog,
+  );
+  if (!amountResult.valid || amountResult.value === undefined) {
+    return { valid: false, error: amountResult.error };
+  }
+  if (!isValidISODate(params.transferDate)) {
+    return { valid: false, error: 'Please select a valid transfer date.' };
+  }
+  if (
+    params.availableSourceBalanceMinor !== undefined &&
+    amountResult.value > params.availableSourceBalanceMinor
+  ) {
+    return {
+      valid: false,
+      error: 'Insufficient balance in source account for this transfer.',
+    };
+  }
+  if (params.kind === 'credit_card_repayment' && params.outstandingCardDebtMinor !== undefined) {
+    if (params.outstandingCardDebtMinor <= 0) {
+      return {
+        valid: false,
+        error: 'This credit card has no outstanding debt to repay.',
+      };
+    }
+    if (amountResult.value > params.outstandingCardDebtMinor) {
+      return {
+        valid: false,
+        error: 'Repayment amount cannot exceed the outstanding credit card debt.',
+      };
+    }
+  }
+  return { valid: true, value: { amountMinor: amountResult.value } };
+}
+
 const VALID_THEMES = ['system', 'light', 'dark'] as const;
 const VALID_DATE_FORMATS = ['YYYY-MM-DD', 'DD/MM/YYYY', 'MM/DD/YYYY', 'DD MMM YYYY'] as const;
 const VALID_GENDERS: readonly GenderOption[] = [
@@ -189,7 +264,8 @@ export function validateBackupPayload(raw: unknown): ValidationResult<BackupPayl
       candidate.schemaVersion !== 3 &&
       candidate.schemaVersion !== 4 &&
       candidate.schemaVersion !== 5 &&
-      candidate.schemaVersion !== 6)
+      candidate.schemaVersion !== 6 &&
+      candidate.schemaVersion !== 7)
   ) {
     return { valid: false, error: 'Unsupported or missing backup schema version.' };
   }
@@ -444,6 +520,70 @@ export function validateBackupPayload(raw: unknown): ValidationResult<BackupPayl
       !isNonEmptyString(rec.updatedAt)
     ) {
       return { valid: false, error: 'Backup contains an invalid budget record.' };
+    }
+  }
+
+  if (candidate.transfers !== undefined) {
+    if (!Array.isArray(candidate.transfers)) {
+      return { valid: false, error: 'Backup transfers must be a list.' };
+    }
+    const accountById = new Map<string, { type: string; currencyCode: string }>();
+    if (Array.isArray(candidate.accounts)) {
+      for (const acc of candidate.accounts) {
+        const rec = acc as Record<string, unknown>;
+        if (isNonEmptyString(rec.id) && typeof rec.type === 'string' && typeof rec.currencyCode === 'string') {
+          accountById.set(rec.id, {
+            type: rec.type,
+            currencyCode: rec.currencyCode.trim().toUpperCase(),
+          });
+        }
+      }
+    }
+    for (const tr of candidate.transfers) {
+      const rec = tr as Record<string, unknown>;
+      const validKind = rec?.kind === 'transfer' || rec?.kind === 'credit_card_repayment';
+      const trCurrency =
+        typeof rec?.currencyCode === 'string' ? rec.currencyCode.trim().toUpperCase() : '';
+      if (
+        !tr ||
+        typeof tr !== 'object' ||
+        !isNonEmptyString(rec.id) ||
+        !validKind ||
+        !isNonEmptyString(rec.fromAccountId) ||
+        !isNonEmptyString(rec.toAccountId) ||
+        rec.fromAccountId === rec.toAccountId ||
+        typeof rec.amountMinor !== 'number' ||
+        !Number.isSafeInteger(rec.amountMinor) ||
+        rec.amountMinor <= 0 ||
+        !isValidIsoCurrencyCode(trCurrency) ||
+        typeof rec.transferDate !== 'string' ||
+        !isValidISODate(rec.transferDate) ||
+        (rec.note !== null && rec.note !== undefined && typeof rec.note !== 'string') ||
+        !isNonEmptyString(rec.createdAt) ||
+        !isNonEmptyString(rec.updatedAt)
+      ) {
+        return { valid: false, error: 'Backup contains an invalid transfer record.' };
+      }
+
+      if (Array.isArray(candidate.accounts)) {
+        const fromAcc = accountById.get(rec.fromAccountId as string);
+        const toAcc = accountById.get(rec.toAccountId as string);
+        if (!fromAcc || !toAcc) {
+          return { valid: false, error: 'Backup transfer references a missing account.' };
+        }
+        if (fromAcc.currencyCode !== trCurrency || toAcc.currencyCode !== trCurrency) {
+          return { valid: false, error: 'Backup transfer currency does not match its accounts.' };
+        }
+        if (fromAcc.type === 'credit_card') {
+          return { valid: false, error: 'Backup transfer cannot originate from a credit card.' };
+        }
+        if (rec.kind === 'transfer' && toAcc.type === 'credit_card') {
+          return { valid: false, error: 'Backup regular transfer cannot target a credit card.' };
+        }
+        if (rec.kind === 'credit_card_repayment' && toAcc.type !== 'credit_card') {
+          return { valid: false, error: 'Backup credit-card repayment must target a credit card.' };
+        }
+      }
     }
   }
 

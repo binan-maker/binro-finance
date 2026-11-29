@@ -15,6 +15,7 @@ import type {
   SyncStateSnapshot,
   ThemePreference,
   TransactionType,
+  TransferKind,
 } from '@/types/models';
 import {
   normalizeDateOfBirthValue,
@@ -52,7 +53,7 @@ export interface SyncRunResult {
   error?: string;
 }
 
-const ENTITY_PUSH_ORDER: readonly SyncEntityType[] = [
+export const ENTITY_PUSH_ORDER: readonly SyncEntityType[] = [
   'profile',
   'settings',
   'account',
@@ -61,6 +62,7 @@ const ENTITY_PUSH_ORDER: readonly SyncEntityType[] = [
   'tag',
   'budget',
   'transaction',
+  'transfer',
   'transaction_tag',
 ];
 
@@ -535,6 +537,30 @@ async function pushOutboxForUser(userId: string): Promise<number> {
               .upsert(rows, { onConflict: 'user_id,id' });
             if (error) throw new Error(error.message);
           }
+        } else if (entityType === 'transfer') {
+          const rows = group
+            .map((item) => snapshot.transfersById.get(item.entity_id))
+            .filter((tr): tr is NonNullable<typeof tr> => Boolean(tr))
+            .map((tr) => ({
+              user_id: userId,
+              id: tr.id,
+              kind: tr.kind,
+              from_account_id: tr.fromAccountId,
+              to_account_id: tr.toAccountId,
+              amount_minor: tr.amountMinor,
+              currency_code: tr.currencyCode,
+              transfer_date: tr.transferDate,
+              note: tr.note,
+              deleted_at: tr.deletedAt,
+              created_at: tr.createdAt,
+              updated_at: tr.updatedAt,
+            }));
+          if (rows.length > 0) {
+            const { error } = await supabase
+              .from('transfers')
+              .upsert(rows, { onConflict: 'user_id,id' });
+            if (error) throw new Error(error.message);
+          }
         } else if (entityType === 'transaction_tag') {
           const rows = group
             .map((item) => snapshot.txTagsByKey.get(item.entity_id))
@@ -705,6 +731,31 @@ interface RemoteTransactionTagRow {
   server_updated_at: string;
 }
 
+interface RemoteTransferRow {
+  id: string;
+  kind: TransferKind;
+  from_account_id: string;
+  to_account_id: string;
+  amount_minor: number;
+  currency_code: string;
+  transfer_date: string;
+  note: string | null;
+  deleted_at: string | null;
+  created_at: string;
+  updated_at: string;
+  server_updated_at: string;
+}
+
+function isMissingOptionalTransfersTableError(message: string): boolean {
+  const lower = message.toLowerCase();
+  return (
+    lower.includes('does not exist') ||
+    lower.includes('could not find the table') ||
+    lower.includes('pgrst205') ||
+    lower.includes('42p01')
+  );
+}
+
 async function fetchKeysetIdPages<T extends { id: string; server_updated_at: string }>(
   tableName: string,
   userId: string,
@@ -773,6 +824,7 @@ async function pullRemoteForUser(
     paymentMethods: [],
     tags: [],
     transactions: [],
+    transfers: [],
     transactionTags: [],
     budgets: [],
   };
@@ -1002,6 +1054,35 @@ async function pullRemoteForUser(
   }));
   if (txPull.nextCursor) nextCursors.transactions = txPull.nextCursor;
   pulledCount += txPull.rows.length;
+
+  // 7b. transfers
+  try {
+    const transferPull = await fetchKeysetIdPages<RemoteTransferRow>(
+      'transfers',
+      userId,
+      nextCursors.transfers,
+    );
+    bundle.transfers = transferPull.rows.map((row) => ({
+      id: row.id,
+      kind: row.kind,
+      fromAccountId: row.from_account_id,
+      toAccountId: row.to_account_id,
+      amountMinor: Number(row.amount_minor),
+      currencyCode: row.currency_code,
+      transferDate: row.transfer_date,
+      note: row.note,
+      deletedAt: row.deleted_at,
+      createdAt: row.created_at,
+      updatedAt: row.updated_at,
+    }));
+    if (transferPull.nextCursor) nextCursors.transfers = transferPull.nextCursor;
+    pulledCount += transferPull.rows.length;
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : '';
+    if (!isMissingOptionalTransfersTableError(msg)) {
+      throw err;
+    }
+  }
 
   // 8. transaction_tags (composite PK: transaction_id, tag_id)
   let ttCursor = nextCursors.transaction_tags;

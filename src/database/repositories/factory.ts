@@ -11,11 +11,13 @@ import { SQLiteSettingsRepository } from './settingsRepository';
 import { SQLiteSyncRepository } from './syncRepository';
 import { SQLiteTagRepository } from './tagRepository';
 import { SQLiteTransactionRepository } from './transactionRepository';
+import { SQLiteTransferRepository } from './transferRepository';
 
 export function createRepositories(getDb: () => Promise<SqlDatabaseAdapter>) {
   return {
     accounts: new SQLiteAccountRepository(getDb),
     transactions: new SQLiteTransactionRepository(getDb),
+    transfers: new SQLiteTransferRepository(getDb),
     categories: new SQLiteCategoryRepository(getDb),
     tags: new SQLiteTagRepository(getDb),
     paymentMethods: new SQLitePaymentMethodRepository(getDb),
@@ -40,4 +42,5 @@ export {
   SQLiteSyncRepository,
   SQLiteTagRepository,
   SQLiteTransactionRepository,
+  SQLiteTransferRepository,
 };

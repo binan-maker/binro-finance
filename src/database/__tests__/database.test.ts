@@ -65,7 +65,7 @@ describe('SQLite V2 migrations, repositories & multi-currency calculations', () 
 
   test('runs V6 migrations idempotently and seeds V2/V3/V4/V5/V6 categories, payment methods, accounts, and settings', async () => {
     const version = await runMigrations(db);
-    expect(version).toBe(7);
+    expect(version).toBe(9);
 
     const categories = await repos.categories.getAll({ includeArchived: true });
     const expectedCount =
@@ -167,7 +167,7 @@ describe('SQLite V2 migrations, repositories & multi-currency calculations', () 
     );
 
     const upgradedVersion = await runMigrations(v1Db);
-    expect(upgradedVersion).toBe(7);
+    expect(upgradedVersion).toBe(9);
 
     const upgradedRepos = createRepositories(async () => v1Db);
     const settings = await upgradedRepos.settings.get();
@@ -464,7 +464,7 @@ describe('SQLite V2 migrations, repositories & multi-currency calculations', () 
     expect(notifs.map((n) => n.id)).toEqual([n2.id]);
 
     const exported = await repos.backup.exportAll('2.0.0');
-    expect(exported.schemaVersion).toBe(6);
+    expect(exported.schemaVersion).toBe(7);
     expect(exported.transactions.length).toBe(1);
     expect(exported.transactions[0].tagIds).toEqual([tag.id]);
 
@@ -579,7 +579,7 @@ describe('SQLite V2 migrations, repositories & multi-currency calculations', () 
     );
 
     const version = await runMigrations(v3Db);
-    expect(version).toBe(7);
+    expect(version).toBe(9);
 
     const upgradedRepos = createRepositories(async () => v3Db);
     const settings = await upgradedRepos.settings.get();
@@ -751,7 +751,7 @@ describe('SQLite V2 migrations, repositories & multi-currency calculations', () 
     // Settings shortcut flag & backup/restore preserve V5 fields cleanly
     await repos.settings.update({ showHomeBudgetShortcut: true });
     const exported = await repos.backup.exportAll('5.0.0');
-    expect(exported.schemaVersion).toBe(6);
+    expect(exported.schemaVersion).toBe(7);
     expect(exported.settings.showHomeBudgetShortcut).toBe(true);
     expect(exported.budgets.some((b) => b.period === 'biweekly' && b.startDate === '2026-11-24')).toBe(
       true,
@@ -786,7 +786,7 @@ describe('SQLite V2 migrations, repositories & multi-currency calculations', () 
     );
 
     const upgraded = await runMigrations(v4Db);
-    expect(upgraded).toBe(7);
+    expect(upgraded).toBe(9);
 
     const v5Repos = createRepositories(async () => v4Db);
     const pm = await v5Repos.paymentMethods.create({
@@ -827,7 +827,7 @@ describe('SQLite V2 migrations, repositories & multi-currency calculations', () 
       dateOfBirth: '1997-04-12',
     });
     const exported = await v5Repos.backup.exportAll('5.0.0');
-    expect(exported.schemaVersion).toBe(6);
+    expect(exported.schemaVersion).toBe(7);
     expect(
       exported.paymentMethods?.find((item) => item.id === pm.id)?.imageUri,
     ).toBe('binro_images/payment_methods/family.jpg');

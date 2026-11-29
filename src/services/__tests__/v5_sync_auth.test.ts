@@ -130,6 +130,7 @@ const remoteState: MockRemoteState = {
     tags: [],
     budgets: [],
     transactions: [],
+    transfers: [],
     transaction_tags: [],
     analytics_events: [],
     user_entitlements: [],
@@ -2739,8 +2740,296 @@ describe('Phase 8: V5 Sync, Auth, Media, Security, Privacy Analytics, Entitlemen
       process.env.EXPO_PUBLIC_GOOGLE_WEB_CLIENT_ID = prevGoogle;
     }
   });
+
+  test('Stage 2 Store & Sync: persists last-used account per (type, currency), refreshes on deleteTransaction, and syncs account_id offline->online', async () => {
+    const prevUrl = process.env.EXPO_PUBLIC_SUPABASE_URL;
+    const prevKey = process.env.EXPO_PUBLIC_SUPABASE_PUBLISHABLE_KEY;
+    const prevGoogle = process.env.EXPO_PUBLIC_GOOGLE_WEB_CLIENT_ID;
+    process.env.EXPO_PUBLIC_SUPABASE_URL = 'https://abcxyz.supabase.co';
+    process.env.EXPO_PUBLIC_SUPABASE_PUBLISHABLE_KEY = 'sb_publishable_real_12345';
+    process.env.EXPO_PUBLIC_GOOGLE_WEB_CLIENT_ID = '123456-abc.apps.googleusercontent.com';
+
+    try {
+      const { summarizeCurrencyAccounts } = await import(
+        '@/services/calculations/financialCalculations'
+      );
+
+      useAppStore.setState({
+        isInitialized: false,
+        isLoading: false,
+        authUser: null,
+        authBusy: false,
+        accountSwitchConflict: null,
+        lastUsedAccountByTypeCurrency: {},
+      });
+      await useAppStore.getState().initializeApp();
+      const bank = await useAppStore.getState().createAccount({
+        name: 'SBI Bank',
+        type: 'bank',
+        currencyCode: 'INR',
+        openingBalanceMinor: 100000,
+      });
+      const card = await useAppStore.getState().createAccount({
+        name: 'Axis Card',
+        type: 'credit_card',
+        currencyCode: 'INR',
+        openingDebtMinor: 2000,
+        creditLimitMinor: 150000,
+      });
+
+      // Offline creation updates lastUsedAccountByTypeCurrency separately for income:INR and expense:INR
+      const incTx = await useAppStore.getState().createTransaction({
+        type: 'income',
+        title: 'Freelance Payout',
+        amountMinor: 50000,
+        currencyCode: 'INR',
+        accountId: bank.id,
+        requireExplicitAccount: true,
+        categoryId: 'cat-inc-freelance',
+        categoryNameSnapshot: 'Freelance',
+        paymentMethodId: 'pm-bank',
+        paymentMethod: 'Bank Transfer',
+        transactionDate: '2026-11-29',
+      });
+      const expTx = await useAppStore.getState().createTransaction({
+        type: 'expense',
+        title: 'Online Order',
+        amountMinor: 8000,
+        currencyCode: 'INR',
+        accountId: card.id,
+        requireExplicitAccount: true,
+        categoryId: 'cat-exp-shopping',
+        categoryNameSnapshot: 'Shopping',
+        paymentMethodId: 'pm-card',
+        paymentMethod: 'Card',
+        transactionDate: '2026-11-29',
+      });
+
+      expect(useAppStore.getState().lastUsedAccountByTypeCurrency).toEqual({
+        'income:INR': bank.id,
+        'expense:INR': card.id,
+      });
+
+      // Re-hydrating store restores persisted lastUsedAccountByTypeCurrency from AsyncStorage
+      useAppStore.setState({ lastUsedAccountByTypeCurrency: {}, isInitialized: false });
+      await useAppStore.getState().initializeApp();
+      expect(useAppStore.getState().lastUsedAccountByTypeCurrency).toEqual({
+        'income:INR': bank.id,
+        'expense:INR': card.id,
+      });
+
+      // Sign in and sync offline transactions with account_id to remote
+      const validJwt = createUnsignedTestJwt({
+        sub: 'g-s2-1',
+        email: 'stage2@example.com',
+      });
+      remoteState.signInWithIdTokenHandler = async () => {
+        const user = {
+          id: 'user-stage2-1',
+          email: 'stage2@example.com',
+          created_at: '2026-01-01T00:00:00.000Z',
+          last_sign_in_at: '2026-11-29T00:00:00.000Z',
+          user_metadata: { full_name: 'Stage2 User' },
+        };
+        return {
+          data: { user, session: { access_token: 'tok-s2', user } },
+          error: null,
+        };
+      };
+      mockGoogleSignInBehavior = async () => ({
+        type: 'success',
+        data: {
+          idToken: validJwt,
+          user: { id: 'g-s2-1', email: 'stage2@example.com', name: 'Stage2 User', photo: null },
+        },
+      });
+
+      const signInRes = await useAppStore.getState().signInWithGoogle();
+      expect(signInRes.status).toBe('success');
+
+      const remoteInc = remoteState.tables.transactions.find((r) => r.id === incTx.id);
+      const remoteExp = remoteState.tables.transactions.find((r) => r.id === expTx.id);
+      expect(remoteInc?.account_id).toBe(bank.id);
+      expect(remoteExp?.account_id).toBe(card.id);
+
+      // Delete expense transaction offline -> refreshes transactions, accounts, pendingOutboxCount & dashboard summary
+      mockNetOnline = false;
+      const beforeSummary = summarizeCurrencyAccounts(
+        useAppStore.getState().accounts,
+        useAppStore.getState().transactions,
+        'INR',
+      );
+      expect(beforeSummary.totalDebtMinor).toBe(10000); // 2000 + 8000
+
+      await useAppStore.getState().deleteTransaction(expTx.id);
+      const afterState = useAppStore.getState();
+      expect(afterState.transactions.some((t) => t.id === expTx.id)).toBe(false);
+      expect(afterState.pendingOutboxCount).toBeGreaterThan(0);
+      expect(afterState.accounts.some((a) => a.id === card.id)).toBe(true);
+      const afterSummary = summarizeCurrencyAccounts(
+        afterState.accounts,
+        afterState.transactions,
+        'INR',
+      );
+      expect(afterSummary.totalDebtMinor).toBe(2000);
+      expect(afterSummary.netPositionMinor).toBe(148000); // 150000 bank - 2000 debt
+    } finally {
+      process.env.EXPO_PUBLIC_SUPABASE_URL = prevUrl;
+      process.env.EXPO_PUBLIC_SUPABASE_PUBLISHABLE_KEY = prevKey;
+      process.env.EXPO_PUBLIC_GOOGLE_WEB_CLIENT_ID = prevGoogle;
+    }
+  });
+
+  test('Stage 3 Store, Sync & Deletion: creates/updates/deletes transfers & card repayments via store, syncs offline->online + tombstones, and verifies 008 SQL & deleteAccountAndData', async () => {
+    const prevUrl = process.env.EXPO_PUBLIC_SUPABASE_URL;
+    const prevKey = process.env.EXPO_PUBLIC_SUPABASE_PUBLISHABLE_KEY;
+    const prevGoogle = process.env.EXPO_PUBLIC_GOOGLE_WEB_CLIENT_ID;
+    process.env.EXPO_PUBLIC_SUPABASE_URL = 'https://abcxyz.supabase.co';
+    process.env.EXPO_PUBLIC_SUPABASE_PUBLISHABLE_KEY = 'sb_publishable_real_12345';
+    process.env.EXPO_PUBLIC_GOOGLE_WEB_CLIENT_ID = '123456-abc.apps.googleusercontent.com';
+
+    try {
+      const migration008 = fs.readFileSync(
+        path.resolve(process.cwd(), 'supabase/migrations/008_v2_transfers.sql'),
+        'utf8',
+      );
+      expect(migration008).toContain('CREATE TABLE IF NOT EXISTS public.transfers');
+      expect(migration008).toContain("kind IN ('transfer', 'credit_card_repayment')");
+      expect(migration008).toContain('binro_validate_transfer_row');
+      expect(migration008).toContain('DELETE FROM public.transfers');
+
+      const { summarizeCurrencyAccounts } = await import(
+        '@/services/calculations/financialCalculations'
+      );
+
+      useAppStore.setState({
+        isInitialized: false,
+        isLoading: false,
+        authUser: null,
+        authBusy: false,
+        accountSwitchConflict: null,
+        lastUsedAccountByTypeCurrency: {},
+      });
+      await useAppStore.getState().initializeApp();
+
+      const bank = await useAppStore.getState().createAccount({
+        name: 'HDFC Savings',
+        type: 'bank',
+        currencyCode: 'INR',
+        openingBalanceMinor: 200000,
+      });
+      const wallet = await useAppStore.getState().createAccount({
+        name: 'PhonePe Wallet',
+        type: 'wallet',
+        currencyCode: 'INR',
+        openingBalanceMinor: 10000,
+      });
+      const card = await useAppStore.getState().createAccount({
+        name: 'HDFC Regalia',
+        type: 'credit_card',
+        currencyCode: 'INR',
+        openingDebtMinor: 15000,
+        creditLimitMinor: 300000,
+      });
+
+      // Offline transfer & repayment via Zustand store
+      const transfer = await useAppStore.getState().createTransfer({
+        kind: 'transfer',
+        fromAccountId: bank.id,
+        toAccountId: wallet.id,
+        amountMinor: 50000,
+        currencyCode: 'INR',
+        transferDate: '2026-11-28',
+        note: 'Top up wallet',
+      });
+      const repayment = await useAppStore.getState().createTransfer({
+        kind: 'credit_card_repayment',
+        fromAccountId: bank.id,
+        toAccountId: card.id,
+        amountMinor: 10000,
+        currencyCode: 'INR',
+        transferDate: '2026-11-29',
+        note: 'Bill payment',
+      });
+
+      let summary = summarizeCurrencyAccounts(
+        useAppStore.getState().accounts,
+        useAppStore.getState().transactions,
+        'INR',
+        useAppStore.getState().transfers,
+      );
+      expect(summary.totalAssetsMinor).toBe(210000); // unchanged (140k + 60k + 10k default cash? default cash starts at 0)
+      expect(summary.totalDebtMinor).toBe(5000); // 15000 - 10000
+      expect(summary.netPositionMinor).toBe(205000); // 210000 - 5000
+
+      // Sign in & sync offline transfers to remote Supabase
+      const validJwt = createUnsignedTestJwt({
+        sub: 'g-s3-1',
+        email: 'stage3@example.com',
+      });
+      remoteState.signInWithIdTokenHandler = async () => {
+        const user = {
+          id: 'user-stage3-1',
+          email: 'stage3@example.com',
+          created_at: '2026-01-01T00:00:00.000Z',
+          last_sign_in_at: '2026-11-29T00:00:00.000Z',
+          user_metadata: { full_name: 'Stage3 User' },
+        };
+        return {
+          data: { user, session: { access_token: 'tok-s3', user } },
+          error: null,
+        };
+      };
+      mockGoogleSignInBehavior = async () => ({
+        type: 'success',
+        data: {
+          idToken: validJwt,
+          user: { id: 'g-s3-1', email: 'stage3@example.com', name: 'Stage3 User', photo: null },
+        },
+      });
+
+      const signInRes = await useAppStore.getState().signInWithGoogle();
+      expect(signInRes.status).toBe('success');
+
+      expect(
+        remoteState.tables.transfers.find((r) => r.id === transfer.id && r.kind === 'transfer')
+          ?.amount_minor,
+      ).toBe(50000);
+      expect(
+        remoteState.tables.transfers.find(
+          (r) => r.id === repayment.id && r.kind === 'credit_card_repayment',
+        )?.amount_minor,
+      ).toBe(10000);
+
+      // Update repayment offline & sync, then delete transfer & verify remote tombstone
+      await useAppStore.getState().updateTransfer(repayment.id, { amountMinor: 12000 });
+      await useAppStore.getState().deleteTransfer(transfer.id);
+      await useAppStore.getState().syncNow();
+
+      const remoteRepayment = remoteState.tables.transfers.find((r) => r.id === repayment.id);
+      const remoteDeletedTransfer = remoteState.tables.transfers.find((r) => r.id === transfer.id);
+      expect(remoteRepayment?.amount_minor).toBe(12000);
+      expect(remoteDeletedTransfer?.deleted_at).toBeTruthy();
+
+      summary = summarizeCurrencyAccounts(
+        useAppStore.getState().accounts,
+        useAppStore.getState().transactions,
+        'INR',
+        useAppStore.getState().transfers,
+      );
+      expect(summary.totalAssetsMinor).toBe(198000); // 200000 + 10000 - 12000
+      expect(summary.totalDebtMinor).toBe(3000); // 15000 - 12000
+      expect(summary.netPositionMinor).toBe(195000); // unchanged net worth!
+
+      // Fallback account deletion cleans up remote transfers before accounts
+      remoteState.simulateMissingDeleteRpc = true;
+      await useAppStore.getState().deleteAccountAndData();
+      expect(remoteState.tables.transfers.some((r) => r.user_id === 'user-stage3-1')).toBe(false);
+      expect(remoteState.tables.accounts.some((r) => r.user_id === 'user-stage3-1')).toBe(false);
+    } finally {
+      process.env.EXPO_PUBLIC_SUPABASE_URL = prevUrl;
+      process.env.EXPO_PUBLIC_SUPABASE_PUBLISHABLE_KEY = prevKey;
+      process.env.EXPO_PUBLIC_GOOGLE_WEB_CLIENT_ID = prevGoogle;
+    }
+  });
 });
-
-
-
-

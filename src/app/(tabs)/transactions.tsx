@@ -23,11 +23,15 @@ import {
   type SegmentOption,
 } from '@/components/common';
 import { TransactionRowItem } from '@/components/transactions/TransactionRowItem';
+import { TransferRowItem } from '@/components/transactions/TransferRowItem';
 import { Radius, Spacing } from '@/constants/theme';
 import { useTheme } from '@/hooks/use-theme';
-import { filterAndSortTransactions } from '@/services/calculations/financialCalculations';
+import {
+  filterAndSortTransactions,
+  filterAndSortTransfers,
+} from '@/services/calculations/financialCalculations';
 import { useAppStore } from '@/store/app-store';
-import type { Transaction, TransactionType } from '@/types/models';
+import type { Transaction, TransactionType, Transfer } from '@/types/models';
 import { formatRelativeDateLabel, getTodayISODate } from '@/utils/date';
 import { formatMoney } from '@/utils/money';
 import { shouldPromptProfileCompletion } from '@/utils/profile';
@@ -36,21 +40,33 @@ import {
   type TransactionsDailyNet,
   type TransactionsListItem,
   type TransactionsSectionSource,
-  type TransactionsSectionWithReminder,
 } from '@/utils/transactionReminder';
 
-type TypeFilter = 'all' | TransactionType;
+type TypeFilter = 'all' | TransactionType | 'transfers';
+
+type CombinedHistoryItem =
+  | TransactionsListItem
+  | { kind: 'transfer'; id: string; transfer: Transfer };
+
+interface CombinedHistorySection {
+  title: string;
+  date: string;
+  dailyNets: TransactionsDailyNet[];
+  data: CombinedHistoryItem[];
+}
 
 export default function TransactionsScreen() {
   const theme = useTheme();
   const router = useRouter();
 
   const settings = useAppStore((s) => s.settings);
+  const accounts = useAppStore((s) => s.accounts);
   const categories = useAppStore((s) => s.categories);
   const tags = useAppStore((s) => s.tags);
   const paymentMethods = useAppStore((s) => s.paymentMethods);
   const currencies = useAppStore((s) => s.currencies);
   const transactions = useAppStore((s) => s.transactions);
+  const transfers = useAppStore((s) => s.transfers);
   const transactionFilters = useAppStore((s) => s.transactionFilters);
   const resetTransactionFilters = useAppStore((s) => s.resetTransactionFilters);
   const authUser = useAppStore((s) => s.authUser);
@@ -127,6 +143,12 @@ export default function TransactionsScreen() {
         activeColor: theme.expense,
         activeTextColor: '#FFFFFF',
       },
+      {
+        label: 'Transfers',
+        value: 'transfers',
+        activeColor: theme.primary,
+        activeTextColor: '#FFFFFF',
+      },
     ],
     [theme.primary, theme.income, theme.expense],
   );
@@ -134,6 +156,10 @@ export default function TransactionsScreen() {
   const categoryMap = useMemo(
     () => new Map(categories.map((c) => [c.id, c])),
     [categories],
+  );
+  const accountMap = useMemo(
+    () => new Map(accounts.map((a) => [a.id, a])),
+    [accounts],
   );
 
   const activeFilterCount =
@@ -147,15 +173,17 @@ export default function TransactionsScreen() {
 
   const filteredTransactions = useMemo(
     () =>
-      filterAndSortTransactions({
-        transactions,
-        categories,
-        paymentMethods,
-        tags,
-        typeFilter,
-        searchQuery,
-        filters: transactionFilters,
-      }),
+      typeFilter === 'transfers'
+        ? []
+        : filterAndSortTransactions({
+            transactions,
+            categories,
+            paymentMethods,
+            tags,
+            typeFilter,
+            searchQuery,
+            filters: transactionFilters,
+          }),
     [
       transactions,
       categories,
@@ -165,6 +193,19 @@ export default function TransactionsScreen() {
       searchQuery,
       transactionFilters,
     ],
+  );
+
+  const filteredTransfers = useMemo(
+    () =>
+      typeFilter === 'income' || typeFilter === 'expense'
+        ? []
+        : filterAndSortTransfers({
+            transfers,
+            accounts,
+            searchQuery,
+            filters: transactionFilters,
+          }),
+    [typeFilter, transfers, accounts, searchQuery, transactionFilters],
   );
 
   const sections = useMemo<TransactionsSectionSource[]>(() => {
@@ -207,6 +248,56 @@ export default function TransactionsScreen() {
       ),
     [sections, authUser, transactionsSignInReminderDismissed],
   );
+
+  const combinedSections = useMemo<CombinedHistorySection[]>(() => {
+    if (filteredTransfers.length === 0) {
+      return sectionsWithReminder;
+    }
+
+    const todayISO = getTodayISODate();
+    const byDate = new Map<string, CombinedHistorySection>();
+    for (const sec of sectionsWithReminder) {
+      byDate.set(sec.date, {
+        date: sec.date,
+        title: sec.title,
+        dailyNets: sec.dailyNets,
+        data: [...sec.data],
+      });
+    }
+
+    for (const tr of filteredTransfers) {
+      const existing = byDate.get(tr.transferDate) ?? {
+        date: tr.transferDate,
+        title: formatRelativeDateLabel(tr.transferDate, settings.dateFormat, todayISO),
+        dailyNets: [],
+        data: [],
+      };
+      existing.data.push({
+        kind: 'transfer',
+        id: `tr:${tr.id}`,
+        transfer: tr,
+      });
+      byDate.set(tr.transferDate, existing);
+    }
+
+    const allSections = Array.from(byDate.values());
+    if (
+      transactionFilters.sortBy === 'newest' ||
+      transactionFilters.sortBy === 'oldest'
+    ) {
+      allSections.sort((a, b) =>
+        transactionFilters.sortBy === 'oldest'
+          ? a.date.localeCompare(b.date)
+          : b.date.localeCompare(a.date),
+      );
+    }
+    return allSections;
+  }, [
+    sectionsWithReminder,
+    filteredTransfers,
+    settings.dateFormat,
+    transactionFilters.sortBy,
+  ]);
 
   const handleInlineGoogleSignIn = async () => {
     if (authBusy) return;
@@ -334,9 +425,27 @@ export default function TransactionsScreen() {
         </View>
 
         <View style={styles.listArea}>
-          {sectionsWithReminder.length === 0 ? (
+          {combinedSections.length === 0 ? (
             <View style={styles.emptyWrap}>
-              {transactions.length === 0 ? (
+              {typeFilter === 'transfers' ? (
+                transfers.length === 0 ? (
+                  <EmptyState
+                    icon="swap-horizontal-outline"
+                    title="No transfers or repayments yet"
+                    description="Move money between accounts or repay a credit card without affecting income or expenses."
+                    actionLabel="Transfer Money"
+                    onAction={() => router.push('/transfers/new')}
+                  />
+                ) : (
+                  <EmptyState
+                    icon="search-outline"
+                    title="No matching transfers"
+                    description="Try clearing your search or adjusting filters."
+                    actionLabel="Reset Filters"
+                    onAction={handleResetAll}
+                  />
+                )
+              ) : transactions.length === 0 && transfers.length === 0 ? (
                 <EmptyState
                   icon="receipt-outline"
                   title="No transactions yet"
@@ -353,8 +462,8 @@ export default function TransactionsScreen() {
               )}
             </View>
           ) : (
-            <SectionList<TransactionsListItem, TransactionsSectionWithReminder>
-              sections={sectionsWithReminder}
+            <SectionList<CombinedHistoryItem, CombinedHistorySection>
+              sections={combinedSections}
               keyExtractor={(item) => item.id}
               stickySectionHeadersEnabled={false}
               showsVerticalScrollIndicator={false}
@@ -398,11 +507,25 @@ export default function TransactionsScreen() {
                     />
                   );
                 }
+                if (item.kind === 'transfer') {
+                  const tr = item.transfer;
+                  return (
+                    <TransferRowItem
+                      transfer={tr}
+                      fromAccount={accountMap.get(tr.fromAccountId) ?? null}
+                      toAccount={accountMap.get(tr.toAccountId) ?? null}
+                      catalog={currencies}
+                      onPress={() => router.push(`/transfers/${tr.id}`)}
+                    />
+                  );
+                }
                 const tx = item.transaction;
                 return (
                   <TransactionRowItem
                     transaction={tx}
                     category={tx.categoryId ? categoryMap.get(tx.categoryId) : undefined}
+                    account={tx.accountId ? (accountMap.get(tx.accountId) ?? null) : null}
+                    showAccountLabel
                     catalog={currencies}
                     onPress={() => router.push(`/transactions/${tx.id}`)}
                   />
@@ -412,7 +535,7 @@ export default function TransactionsScreen() {
           )}
         </View>
 
-        {/* Full-Width "+ Add Transaction" CTA Docked Above Bottom Navigation */}
+        {/* Full-Width CTA Docked Above Bottom Navigation */}
         <Animated.View
           pointerEvents={ctaVisible ? 'auto' : 'none'}
           style={[
@@ -429,19 +552,53 @@ export default function TransactionsScreen() {
               ],
             },
           ]}>
-          <Pressable
-            onPress={() => router.push('/transactions/add')}
-            accessibilityRole="button"
-            accessibilityLabel="Add Transaction"
-            style={({ pressed }) => [
-              styles.addCtaButton,
-              { backgroundColor: theme.primary },
-              pressed && styles.ctaPressed,
-            ]}>
-            <Text style={[styles.addCtaText, { color: theme.primaryText }]}>
-              + Add Transaction
-            </Text>
-          </Pressable>
+          {typeFilter === 'transfers' ? (
+            <View style={styles.dualCtaRow}>
+              <Pressable
+                onPress={() => router.push('/transfers/new')}
+                accessibilityRole="button"
+                accessibilityLabel="Transfer Money"
+                style={({ pressed }) => [
+                  styles.addCtaButton,
+                  styles.dualCtaItem,
+                  { backgroundColor: theme.primary },
+                  pressed && styles.ctaPressed,
+                ]}>
+                <Text style={[styles.addCtaText, { color: theme.primaryText }]}>
+                  + Transfer
+                </Text>
+              </Pressable>
+              <Pressable
+                onPress={() => router.push('/transfers/repay')}
+                accessibilityRole="button"
+                accessibilityLabel="Repay Credit Card"
+                style={({ pressed }) => [
+                  styles.addCtaButton,
+                  styles.dualCtaItem,
+                  styles.secondaryCtaBorder,
+                  { backgroundColor: theme.surface, borderColor: theme.border },
+                  pressed && styles.ctaPressed,
+                ]}>
+                <Text style={[styles.addCtaText, { color: theme.text }]}>
+                  Pay Card
+                </Text>
+              </Pressable>
+            </View>
+          ) : (
+            <Pressable
+              onPress={() => router.push('/transactions/add')}
+              accessibilityRole="button"
+              accessibilityLabel="Add Transaction"
+              style={({ pressed }) => [
+                styles.addCtaButton,
+                { backgroundColor: theme.primary },
+                pressed && styles.ctaPressed,
+              ]}>
+              <Text style={[styles.addCtaText, { color: theme.primaryText }]}>
+                + Add Transaction
+              </Text>
+            </Pressable>
+          )}
         </Animated.View>
       </View>
     </AppScreen>
@@ -560,6 +717,16 @@ const styles = StyleSheet.create({
   },
   ctaPressed: {
     opacity: 0.88,
+  },
+  dualCtaRow: {
+    flexDirection: 'row',
+    gap: Spacing.two,
+  },
+  dualCtaItem: {
+    flex: 1,
+  },
+  secondaryCtaBorder: {
+    borderWidth: 1,
   },
   addCtaText: {
     fontSize: 15,

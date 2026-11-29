@@ -21,6 +21,7 @@ import type {
   TagRow,
   TransactionRow,
   TransactionTagRow,
+  TransferRow,
 } from '@/types/database';
 import type {
   Account,
@@ -33,6 +34,7 @@ import type {
   SyncStateSnapshot,
   Tag,
   Transaction,
+  Transfer,
   UserEntitlement,
 } from '@/types/models';
 import { generateUUID } from '@/utils/uuid';
@@ -45,6 +47,7 @@ import {
   mapSettingsRow,
   mapTagRow,
   mapTransactionRow,
+  mapTransferRow,
 } from './mappers';
 
 export interface OutboxEnqueueInput {
@@ -84,6 +87,7 @@ export interface RemoteSyncPullBundle {
   paymentMethods: (PaymentMethodRecord & { deletedAt: string | null })[];
   tags: (Tag & { deletedAt: string | null })[];
   transactions: (Omit<Transaction, 'tagIds'> & { deletedAt: string | null })[];
+  transfers?: (Transfer & { deletedAt: string | null })[];
   transactionTags: {
     transactionId: string;
     tagId: string;
@@ -338,6 +342,7 @@ export class SQLiteSyncRepository implements ISyncRepository {
     const pms = await db.getAllAsync<PaymentMethodRow>('SELECT * FROM payment_methods');
     const tags = await db.getAllAsync<TagRow>('SELECT * FROM tags');
     const transactions = await db.getAllAsync<TransactionRow>('SELECT * FROM transactions');
+    const transfers = await db.getAllAsync<TransferRow>('SELECT * FROM transfers');
     const txTags = await db.getAllAsync<TransactionTagRow>('SELECT * FROM transaction_tags');
     const budgets = await db.getAllAsync<BudgetRow>('SELECT * FROM budgets');
 
@@ -411,6 +416,9 @@ export class SQLiteSyncRepository implements ISyncRepository {
       for (const tx of transactions) {
         await enqueue('transaction', tx.id, tx.deleted_at ? 'delete' : 'upsert', tx.deleted_at ?? tx.updated_at);
       }
+      for (const tr of transfers) {
+        await enqueue('transfer', tr.id, tr.deleted_at ? 'delete' : 'upsert', tr.deleted_at ?? tr.updated_at);
+      }
       for (const tt of txTags) {
         await enqueue(
           'transaction_tag',
@@ -429,6 +437,7 @@ export class SQLiteSyncRepository implements ISyncRepository {
     paymentMethodsById: Map<string, PaymentMethodRecord & { deletedAt: string | null }>;
     tagsById: Map<string, Tag & { deletedAt: string | null }>;
     transactionsById: Map<string, Omit<Transaction, 'tagIds'> & { deletedAt: string | null }>;
+    transfersById: Map<string, Transfer & { deletedAt: string | null }>;
     txTagsByKey: Map<string, { transactionId: string; tagId: string; deletedAt: string | null; updatedAt: string }>;
     budgetsById: Map<string, Budget & { deletedAt: string | null }>;
   }> {
@@ -444,6 +453,7 @@ export class SQLiteSyncRepository implements ISyncRepository {
     const paymentMethodsById = new Map<string, PaymentMethodRecord & { deletedAt: string | null }>();
     const tagsById = new Map<string, Tag & { deletedAt: string | null }>();
     const transactionsById = new Map<string, Omit<Transaction, 'tagIds'> & { deletedAt: string | null }>();
+    const transfersById = new Map<string, Transfer & { deletedAt: string | null }>();
     const txTagsByKey = new Map<
       string,
       { transactionId: string; tagId: string; deletedAt: string | null; updatedAt: string }
@@ -496,6 +506,15 @@ export class SQLiteSyncRepository implements ISyncRepository {
       }
     }
 
+    const transferIds = items.filter((i) => i.entity_type === 'transfer').map((i) => i.entity_id);
+    if (transferIds.length > 0) {
+      const ph = transferIds.map(() => '?').join(', ');
+      const rows = await db.getAllAsync<TransferRow>(`SELECT * FROM transfers WHERE id IN (${ph})`, ...transferIds);
+      for (const r of rows) {
+        transfersById.set(r.id, { ...mapTransferRow(r), deletedAt: r.deleted_at ?? null });
+      }
+    }
+
     const budgetIds = items.filter((i) => i.entity_type === 'budget').map((i) => i.entity_id);
     if (budgetIds.length > 0) {
       const ph = budgetIds.map(() => '?').join(', ');
@@ -531,6 +550,7 @@ export class SQLiteSyncRepository implements ISyncRepository {
       paymentMethodsById,
       tagsById,
       transactionsById,
+      transfersById,
       txTagsByKey,
       budgetsById,
     };
@@ -873,11 +893,22 @@ export class SQLiteSyncRepository implements ISyncRepository {
 
         let resolvedAccountId: string | null = tx.accountId ?? null;
         if (resolvedAccountId) {
-          const accRow = await db.getFirstAsync<Pick<AccountRow, 'id'>>(
-            'SELECT id FROM accounts WHERE id = ? LIMIT 1',
+          const accRow = await db.getFirstAsync<
+            Pick<AccountRow, 'id' | 'type' | 'currency_code' | 'deleted_at'>
+          >(
+            'SELECT id, type, currency_code, deleted_at FROM accounts WHERE id = ? LIMIT 1',
             resolvedAccountId,
           );
-          if (!accRow) {
+          const sameCurrency =
+            accRow?.currency_code.trim().toUpperCase() === tx.currencyCode.trim().toUpperCase();
+          const violatesActiveCreditIncome =
+            tx.deletedAt === null && tx.type === 'income' && accRow?.type === 'credit_card';
+          if (
+            !accRow ||
+            !sameCurrency ||
+            violatesActiveCreditIncome ||
+            (tx.deletedAt === null && accRow.deleted_at !== null)
+          ) {
             resolvedAccountId = null;
           }
         }
@@ -947,6 +978,77 @@ export class SQLiteSyncRepository implements ISyncRepository {
           tt.updatedAt,
         );
       }
+
+      for (const tr of bundle.transfers ?? []) {
+        const existing = await db.getFirstAsync<Pick<TransferRow, 'id' | 'updated_at' | 'deleted_at'>>(
+          'SELECT id, updated_at, deleted_at FROM transfers WHERE id = ? LIMIT 1',
+          tr.id,
+        );
+        const existingStamp = existing ? (existing.deleted_at ?? existing.updated_at) : '';
+        const incomingStamp = tr.deletedAt ?? tr.updatedAt;
+        if (existing && existingStamp > incomingStamp) continue;
+
+        if (!Number.isSafeInteger(tr.amountMinor) || tr.amountMinor <= 0) continue;
+        if (tr.fromAccountId === tr.toAccountId) continue;
+
+        const fromAcc = await db.getFirstAsync<
+          Pick<AccountRow, 'id' | 'type' | 'currency_code' | 'deleted_at'>
+        >(
+          'SELECT id, type, currency_code, deleted_at FROM accounts WHERE id = ? LIMIT 1',
+          tr.fromAccountId,
+        );
+        const toAcc = await db.getFirstAsync<
+          Pick<AccountRow, 'id' | 'type' | 'currency_code' | 'deleted_at'>
+        >(
+          'SELECT id, type, currency_code, deleted_at FROM accounts WHERE id = ? LIMIT 1',
+          tr.toAccountId,
+        );
+        if (!fromAcc || !toAcc) continue;
+
+        const normalizedCurrency = tr.currencyCode.trim().toUpperCase();
+        const sameCurrency =
+          fromAcc.currency_code.trim().toUpperCase() === normalizedCurrency &&
+          toAcc.currency_code.trim().toUpperCase() === normalizedCurrency;
+        const validAccountKinds =
+          fromAcc.type !== 'credit_card' &&
+          (tr.kind === 'transfer'
+            ? toAcc.type !== 'credit_card'
+            : toAcc.type === 'credit_card');
+        const accountsActiveIfLive =
+          tr.deletedAt !== null || (fromAcc.deleted_at === null && toAcc.deleted_at === null);
+
+        if (!sameCurrency || !validAccountKinds || !accountsActiveIfLive) {
+          continue;
+        }
+
+        await db.runAsync(
+          `INSERT INTO transfers (
+            id, kind, from_account_id, to_account_id, amount_minor,
+            currency_code, transfer_date, note, deleted_at, created_at, updated_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          ON CONFLICT(id) DO UPDATE SET
+            kind = excluded.kind,
+            from_account_id = excluded.from_account_id,
+            to_account_id = excluded.to_account_id,
+            amount_minor = excluded.amount_minor,
+            currency_code = excluded.currency_code,
+            transfer_date = excluded.transfer_date,
+            note = excluded.note,
+            deleted_at = excluded.deleted_at,
+            updated_at = excluded.updated_at`,
+          tr.id,
+          tr.kind,
+          tr.fromAccountId,
+          tr.toAccountId,
+          tr.amountMinor,
+          normalizedCurrency,
+          tr.transferDate,
+          tr.note,
+          tr.deletedAt,
+          tr.createdAt,
+          tr.updatedAt,
+        );
+      }
     });
   }
 
@@ -976,6 +1078,7 @@ export class SQLiteSyncRepository implements ISyncRepository {
       await db.runAsync('DELETE FROM sync_outbox');
       await db.runAsync('DELETE FROM media_sync_map');
       await db.runAsync('DELETE FROM transaction_tags');
+      await db.runAsync('DELETE FROM transfers');
       await db.runAsync('DELETE FROM transactions');
       await db.runAsync('DELETE FROM budgets');
       await db.runAsync('DELETE FROM tags');
@@ -1126,6 +1229,11 @@ export class SQLiteSyncRepository implements ISyncRepository {
       'SELECT COUNT(*) AS cnt FROM transactions WHERE deleted_at IS NULL',
     );
     if ((txCount?.cnt ?? 0) > 0) return true;
+
+    const transferCount = await db.getFirstAsync<{ cnt: number }>(
+      'SELECT COUNT(*) AS cnt FROM transfers WHERE deleted_at IS NULL',
+    );
+    if ((transferCount?.cnt ?? 0) > 0) return true;
 
     const budgetCount = await db.getFirstAsync<{ cnt: number }>(
       'SELECT COUNT(*) AS cnt FROM budgets WHERE deleted_at IS NULL',

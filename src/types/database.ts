@@ -23,6 +23,8 @@ import type {
   ThemePreference,
   Transaction,
   TransactionType,
+  Transfer,
+  TransferKind,
   UserEntitlement,
 } from './models';
 
@@ -58,6 +60,20 @@ export interface TransactionRow {
   payment_method_id: string | null;
   payment_method: string | null;
   transaction_date: string;
+  note: string | null;
+  deleted_at?: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface TransferRow {
+  id: string;
+  kind: TransferKind;
+  from_account_id: string;
+  to_account_id: string;
+  amount_minor: number;
+  currency_code: string;
+  transfer_date: string;
   note: string | null;
   deleted_at?: string | null;
   created_at: string;
@@ -249,6 +265,8 @@ export interface CreateTransactionInput {
   amountMinor: number;
   currencyCode: string;
   accountId?: string | null;
+  requireExplicitAccount?: boolean;
+  ownerUserId?: string | null;
   categoryId: string | null;
   categoryNameSnapshot: string;
   paymentMethodId?: string | null;
@@ -264,6 +282,7 @@ export interface UpdateTransactionInput {
   amountMinor?: number;
   currencyCode?: string;
   accountId?: string | null;
+  ownerUserId?: string | null;
   categoryId?: string | null;
   categoryNameSnapshot?: string;
   paymentMethodId?: string | null;
@@ -285,6 +304,37 @@ export interface TransactionFilters {
   currencyCode?: string;
   paymentMethodId?: string;
   paymentMethod?: string | 'all';
+  limit?: number;
+  offset?: number;
+}
+
+export interface CreateTransferInput {
+  id?: string;
+  kind: TransferKind;
+  fromAccountId: string;
+  toAccountId: string;
+  amountMinor: number;
+  currencyCode: string;
+  transferDate: string;
+  note?: string | null;
+  ownerUserId?: string | null;
+}
+
+export interface UpdateTransferInput {
+  fromAccountId?: string;
+  toAccountId?: string;
+  amountMinor?: number;
+  transferDate?: string;
+  note?: string | null;
+  ownerUserId?: string | null;
+}
+
+export interface TransferFilters {
+  kind?: TransferKind | 'all';
+  accountId?: string;
+  currencyCode?: string;
+  startDate?: string;
+  endDate?: string;
   limit?: number;
   offset?: number;
 }
@@ -391,6 +441,7 @@ export interface BackupPayload {
   paymentMethods?: PaymentMethodRecord[];
   budgets: Budget[];
   transactions: Transaction[];
+  transfers?: Transfer[];
   notifications?: AppNotification[];
   mediaAssets?: Record<string, BackupMediaAsset>;
 }
@@ -398,6 +449,8 @@ export interface BackupPayload {
 export interface RestoreResult {
   accountsInserted?: number;
   accountsSkipped?: number;
+  transfersInserted?: number;
+  transfersSkipped?: number;
   categoriesInserted: number;
   categoriesSkipped: number;
   tagsInserted: number;
@@ -437,6 +490,14 @@ export interface ITransactionRepository {
   getByDateRange(startDate: string, endDate: string): Promise<Transaction[]>;
   create(input: CreateTransactionInput): Promise<Transaction>;
   update(id: string, input: UpdateTransactionInput): Promise<Transaction>;
+  delete(id: string): Promise<void>;
+}
+
+export interface ITransferRepository {
+  getAll(filters?: TransferFilters): Promise<Transfer[]>;
+  getById(id: string): Promise<Transfer | null>;
+  create(input: CreateTransferInput): Promise<Transfer>;
+  update(id: string, input: UpdateTransferInput): Promise<Transfer>;
   delete(id: string): Promise<void>;
 }
 

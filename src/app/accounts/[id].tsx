@@ -22,6 +22,7 @@ import {
   EmptyState,
 } from '@/components/common';
 import { TransactionRowItem } from '@/components/transactions/TransactionRowItem';
+import { TransferRowItem } from '@/components/transactions/TransferRowItem';
 import { getCurrencyConfig } from '@/constants/currencies';
 import { Radius, Spacing } from '@/constants/theme';
 import { useTheme } from '@/hooks/use-theme';
@@ -84,6 +85,7 @@ export default function AccountDetailScreen() {
   const categories = useAppStore((s) => s.categories);
   const currencies = useAppStore((s) => s.currencies);
   const transactions = useAppStore((s) => s.transactions);
+  const transfers = useAppStore((s) => s.transfers);
   const updateAccount = useAppStore((s) => s.updateAccount);
   const setDefaultAccount = useAppStore((s) => s.setDefaultAccount);
   const archiveAccount = useAppStore((s) => s.archiveAccount);
@@ -114,8 +116,11 @@ export default function AccountDetailScreen() {
   const [actionError, setActionError] = useState<string | null>(null);
 
   const summary = useMemo(
-    () => (account ? calculateAccountBalanceSummary(account, transactions) : null),
-    [account, transactions],
+    () =>
+      account
+        ? calculateAccountBalanceSummary(account, transactions, transfers)
+        : null,
+    [account, transactions, transfers],
   );
 
   const linkedTransactions = useMemo(() => {
@@ -123,9 +128,20 @@ export default function AccountDetailScreen() {
     return transactions.filter((tx) => tx.accountId === account.id);
   }, [account, transactions]);
 
+  const linkedTransfers = useMemo(() => {
+    if (!account) return [];
+    return transfers.filter(
+      (tr) => tr.fromAccountId === account.id || tr.toAccountId === account.id,
+    );
+  }, [account, transfers]);
+
   const categoryMap = useMemo(
     () => new Map(categories.map((c) => [c.id, c])),
     [categories],
+  );
+  const accountMap = useMemo(
+    () => new Map(accounts.map((a) => [a.id, a])),
+    [accounts],
   );
 
   const otherActiveSameCurrency = useMemo(() => {
@@ -157,7 +173,10 @@ export default function AccountDetailScreen() {
   const currencyConfig = getCurrencyConfig(account.currencyCode, currencies);
   const isCard = account.type === 'credit_card';
   const todayISO = getTodayISODate();
-  const canDelete = !account.isDefault && summary.transactionCount === 0;
+  const canDelete =
+    !account.isDefault &&
+    summary.transactionCount === 0 &&
+    linkedTransfers.length === 0;
 
   const availableCreditMinor =
     isCard && summary.creditLimitMinor !== null
@@ -343,6 +362,31 @@ export default function AccountDetailScreen() {
       edges={['top', 'bottom', 'left', 'right']}
       footer={
         <View style={styles.footerCol}>
+          {!account.isArchived ? (
+            <View style={styles.footerRow}>
+              <View style={styles.flex1}>
+                <AppButton
+                  label={isCard ? 'Make Repayment' : 'Transfer Money'}
+                  variant="secondary"
+                  icon={
+                    <Ionicons
+                      name={isCard ? 'card-outline' : 'swap-horizontal-outline'}
+                      size={16}
+                      color={theme.text}
+                    />
+                  }
+                  onPress={() =>
+                    router.push(
+                      isCard
+                        ? `/transfers/repay?cardId=${account.id}`
+                        : `/transfers/new?fromAccountId=${account.id}`,
+                    )
+                  }
+                  fullWidth
+                />
+              </View>
+            </View>
+          ) : null}
           <View style={styles.footerRow}>
             {!account.isArchived && !account.isDefault && !isCard ? (
               <View style={styles.flex1}>
@@ -534,6 +578,33 @@ export default function AccountDetailScreen() {
 
         <View style={styles.detailRow}>
           <Text style={[styles.detailLabel, { color: theme.textSecondary }]}>
+            {isCard ? 'Card Repayments' : 'Transfers In'}
+          </Text>
+          <Text style={[styles.detailValue, { color: theme.income }]}>
+            {formatMoney(summary.incomingTransfersMinor, account.currencyCode, {
+              catalog: currencies,
+            })}
+          </Text>
+        </View>
+        {!isCard ? (
+          <>
+            <View style={[styles.divider, { backgroundColor: theme.border }]} />
+            <View style={styles.detailRow}>
+              <Text style={[styles.detailLabel, { color: theme.textSecondary }]}>
+                Transfers Out
+              </Text>
+              <Text style={[styles.detailValue, { color: theme.text }]}>
+                {formatMoney(summary.outgoingTransfersMinor, account.currencyCode, {
+                  catalog: currencies,
+                })}
+              </Text>
+            </View>
+          </>
+        ) : null}
+        <View style={[styles.divider, { backgroundColor: theme.border }]} />
+
+        <View style={styles.detailRow}>
+          <Text style={[styles.detailLabel, { color: theme.textSecondary }]}>
             Include in Net Worth
           </Text>
           <Text style={[styles.detailValue, { color: theme.text }]}>
@@ -545,6 +616,40 @@ export default function AccountDetailScreen() {
       {actionError ? (
         <Text style={[styles.errorText, { color: theme.danger }]}>{actionError}</Text>
       ) : null}
+
+      <View style={styles.sectionHeaderRow}>
+        <Text style={[styles.sectionTitle, { color: theme.text }]}>
+          Transfers & Repayments ({linkedTransfers.length})
+        </Text>
+      </View>
+
+      {linkedTransfers.length === 0 ? (
+        <AppCard>
+          <Text style={[styles.emptyTxText, { color: theme.textSecondary }]}>
+            No transfers or repayments recorded on this account yet.
+          </Text>
+        </AppCard>
+      ) : (
+        <View style={styles.txList}>
+          {linkedTransfers.slice(0, 20).map((tr) => (
+            <TransferRowItem
+              key={tr.id}
+              transfer={tr}
+              fromAccount={accountMap.get(tr.fromAccountId) ?? null}
+              toAccount={accountMap.get(tr.toAccountId) ?? null}
+              perspectiveAccountId={account.id}
+              catalog={currencies}
+              subtitle={formatTransactionDateTimeRowLabel(
+                tr.transferDate,
+                tr.createdAt,
+                settings.dateFormat,
+                todayISO,
+              )}
+              onPress={() => router.push(`/transfers/${tr.id}`)}
+            />
+          ))}
+        </View>
+      )}
 
       <View style={styles.sectionHeaderRow}>
         <Text style={[styles.sectionTitle, { color: theme.text }]}>
@@ -631,7 +736,7 @@ export default function AccountDetailScreen() {
                 {ACCOUNT_TYPES.map((item) => {
                   const selected = typeInput === item.type;
                   const crossesCardBoundary =
-                    summary.transactionCount > 0 &&
+                    (summary.transactionCount > 0 || linkedTransfers.length > 0) &&
                     (item.type === 'credit_card') !== (account.type === 'credit_card');
                   const lockedDefaultToCard =
                     account.isDefault && item.type === 'credit_card';
@@ -667,9 +772,9 @@ export default function AccountDetailScreen() {
                   );
                 })}
               </View>
-              {summary.transactionCount > 0 ? (
+              {summary.transactionCount > 0 || linkedTransfers.length > 0 ? (
                 <Text style={[styles.helperCaption, { color: theme.textMuted }]}>
-                  Switching between Asset and Credit Card types is locked once transactions exist.
+                  Switching between Asset and Credit Card types is locked once transactions or transfers exist.
                 </Text>
               ) : account.isDefault ? (
                 <Text style={[styles.helperCaption, { color: theme.textMuted }]}>
@@ -904,7 +1009,7 @@ export default function AccountDetailScreen() {
       <ConfirmDialog
         visible={deleteDialogVisible}
         title="Delete Account?"
-        message={`Permanently delete "${account.name}"? This is only allowed because no transactions are assigned to it.`}
+        message={`Permanently delete "${account.name}"? This is only allowed because no transactions or transfers are assigned to it.`}
         confirmLabel="Delete"
         cancelLabel="Cancel"
         destructive

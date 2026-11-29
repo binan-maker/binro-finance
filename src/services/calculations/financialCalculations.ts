@@ -9,6 +9,7 @@ import type {
   Tag,
   Transaction,
   TransactionType,
+  Transfer,
 } from '@/types/models';
 import type {
   AccountBalanceSummary,
@@ -187,10 +188,13 @@ export function summarizeTransactions(
 export function calculateAccountBalanceSummary(
   account: Account,
   transactions: readonly Transaction[],
+  transfers: readonly Transfer[] = [],
 ): AccountBalanceSummary {
   const normalizedCurrency = account.currencyCode.trim().toUpperCase();
   let totalIncomeMinor = 0;
   let totalExpensesMinor = 0;
+  let outgoingTransfersMinor = 0;
+  let incomingTransfersMinor = 0;
   let transactionCount = 0;
 
   for (const tx of transactions) {
@@ -206,10 +210,27 @@ export function calculateAccountBalanceSummary(
     }
   }
 
+  for (const tr of transfers) {
+    if ((tr.currencyCode || normalizedCurrency).trim().toUpperCase() !== normalizedCurrency) {
+      continue;
+    }
+    if (tr.fromAccountId === account.id) {
+      outgoingTransfersMinor += tr.amountMinor;
+    }
+    if (tr.toAccountId === account.id) {
+      incomingTransfersMinor += tr.amountMinor;
+    }
+  }
+
   const netMovementMinor = calculateNetMovementMinor(totalIncomeMinor, totalExpensesMinor);
 
   if (account.type === 'credit_card') {
-    const rawDebtMinor = account.openingDebtMinor + totalExpensesMinor - totalIncomeMinor;
+    const rawDebtMinor =
+      account.openingDebtMinor +
+      totalExpensesMinor -
+      totalIncomeMinor -
+      incomingTransfersMinor +
+      outgoingTransfersMinor;
     const debtMinor = Math.max(0, rawDebtMinor);
     const creditSurplusMinor = Math.max(0, -rawDebtMinor);
     return {
@@ -220,6 +241,8 @@ export function calculateAccountBalanceSummary(
       creditLimitMinor: account.creditLimitMinor ?? null,
       totalIncomeMinor,
       totalExpensesMinor,
+      outgoingTransfersMinor,
+      incomingTransfersMinor,
       netMovementMinor,
       transactionCount,
       assetBalanceMinor: 0,
@@ -230,11 +253,12 @@ export function calculateAccountBalanceSummary(
     };
   }
 
-  const assetBalanceMinor = calculateCurrentBalanceMinor(
-    account.openingBalanceMinor,
-    totalIncomeMinor,
-    totalExpensesMinor,
-  );
+  const assetBalanceMinor =
+    account.openingBalanceMinor +
+    totalIncomeMinor -
+    totalExpensesMinor +
+    incomingTransfersMinor -
+    outgoingTransfersMinor;
 
   return {
     account,
@@ -244,6 +268,8 @@ export function calculateAccountBalanceSummary(
     creditLimitMinor: null,
     totalIncomeMinor,
     totalExpensesMinor,
+    outgoingTransfersMinor,
+    incomingTransfersMinor,
     netMovementMinor,
     transactionCount,
     assetBalanceMinor,
@@ -254,10 +280,37 @@ export function calculateAccountBalanceSummary(
   };
 }
 
+export function calculateAccountAvailableBalanceMinor(
+  account: Account,
+  transactions: readonly Transaction[],
+  transfers: readonly Transfer[] = [],
+  excludeTransferId?: string | null,
+): number {
+  const scopedTransfers = excludeTransferId
+    ? transfers.filter((tr) => tr.id !== excludeTransferId)
+    : transfers;
+  const summary = calculateAccountBalanceSummary(account, transactions, scopedTransfers);
+  return summary.assetBalanceMinor;
+}
+
+export function calculateCreditCardDebtMinor(
+  account: Account,
+  transactions: readonly Transaction[],
+  transfers: readonly Transfer[] = [],
+  excludeTransferId?: string | null,
+): number {
+  const scopedTransfers = excludeTransferId
+    ? transfers.filter((tr) => tr.id !== excludeTransferId)
+    : transfers;
+  const summary = calculateAccountBalanceSummary(account, transactions, scopedTransfers);
+  return summary.debtMinor;
+}
+
 export function summarizeCurrencyAccounts(
   accounts: readonly Account[],
   transactions: readonly Transaction[],
   currencyCode: string,
+  transfers: readonly Transfer[] = [],
 ): CurrencyAccountsSummary {
   const normalizedCurrency = currencyCode.trim().toUpperCase() || DEFAULT_CURRENCY_CODE;
   const scopedAccounts = accounts.filter(
@@ -265,7 +318,7 @@ export function summarizeCurrencyAccounts(
   );
 
   const accountSummaries = scopedAccounts.map((acc) =>
-    calculateAccountBalanceSummary(acc, transactions),
+    calculateAccountBalanceSummary(acc, transactions, transfers),
   );
 
   let totalAssetsMinor = 0;
@@ -320,6 +373,7 @@ export function summarizeAccountsByCurrency(
   accounts: readonly Account[],
   transactions: readonly Transaction[],
   preferredCurrency: string = DEFAULT_CURRENCY_CODE,
+  transfers: readonly Transfer[] = [],
 ): CurrencyAccountsSummary[] {
   const normalizedPreferred = preferredCurrency.trim().toUpperCase();
   const currencySet = new Set<string>();
@@ -338,7 +392,7 @@ export function summarizeAccountsByCurrency(
       if (b === normalizedPreferred) return 1;
       return a.localeCompare(b);
     })
-    .map((code) => summarizeCurrencyAccounts(accounts, transactions, code));
+    .map((code) => summarizeCurrencyAccounts(accounts, transactions, code, transfers));
 }
 
 export function getDistinctTransactionCurrencies(
@@ -528,6 +582,101 @@ export function filterAndSortTransactions(params: {
       case 'newest':
       default: {
         const dateCmp = b.transactionDate.localeCompare(a.transactionDate);
+        if (dateCmp !== 0) return dateCmp;
+        return b.createdAt.localeCompare(a.createdAt);
+      }
+    }
+  });
+}
+
+export function filterAndSortTransfers(params: {
+  transfers: readonly Transfer[];
+  accounts: readonly Account[];
+  searchQuery?: string;
+  filters: TransactionFilterState;
+  referenceToday?: string;
+}): Transfer[] {
+  const {
+    transfers,
+    accounts,
+    searchQuery = '',
+    filters,
+    referenceToday = getTodayISODate(),
+  } = params;
+
+  if (
+    filters.categoryIds.length > 0 ||
+    filters.paymentMethodIds.length > 0 ||
+    filters.tagIds.length > 0
+  ) {
+    return [];
+  }
+
+  const accountMap = new Map(accounts.map((a) => [a.id, a]));
+  const selectedYearsSet = new Set(filters.selectedYears);
+  const dateRange = resolveDatePresetRange({
+    preset: filters.datePreset,
+    referenceToday,
+    customStartDate: filters.customStartDate,
+    customEndDate: filters.customEndDate,
+  });
+  const term = searchQuery.trim().toLowerCase();
+
+  const filtered = transfers.filter((tr) => {
+    if (
+      filters.currencyCode !== 'all' &&
+      tr.currencyCode.toUpperCase() !== filters.currencyCode.toUpperCase()
+    ) {
+      return false;
+    }
+    if (dateRange.startDate && tr.transferDate < dateRange.startDate) {
+      return false;
+    }
+    if (dateRange.endDate && tr.transferDate > dateRange.endDate) {
+      return false;
+    }
+    if (selectedYearsSet.size > 0 && isValidISODate(tr.transferDate)) {
+      const { year } = parseISODateParts(tr.transferDate);
+      if (!selectedYearsSet.has(year)) {
+        return false;
+      }
+    }
+    if (term) {
+      const fromName = accountMap.get(tr.fromAccountId)?.name ?? '';
+      const toName = accountMap.get(tr.toAccountId)?.name ?? '';
+      const kindLabel =
+        tr.kind === 'credit_card_repayment'
+          ? 'credit card repayment card payment'
+          : 'transfer internal';
+      const haystack =
+        `${kindLabel} ${fromName} ${toName} ${tr.note ?? ''} ${tr.currencyCode}`.toLowerCase();
+      if (!haystack.includes(term)) {
+        return false;
+      }
+    }
+    return true;
+  });
+
+  return [...filtered].sort((a, b) => {
+    switch (filters.sortBy) {
+      case 'oldest': {
+        const dateCmp = a.transferDate.localeCompare(b.transferDate);
+        if (dateCmp !== 0) return dateCmp;
+        return a.createdAt.localeCompare(b.createdAt);
+      }
+      case 'highest_amount': {
+        const amtCmp = b.amountMinor - a.amountMinor;
+        if (amtCmp !== 0) return amtCmp;
+        return b.transferDate.localeCompare(a.transferDate);
+      }
+      case 'lowest_amount': {
+        const amtCmp = a.amountMinor - b.amountMinor;
+        if (amtCmp !== 0) return amtCmp;
+        return b.transferDate.localeCompare(a.transferDate);
+      }
+      case 'newest':
+      default: {
+        const dateCmp = b.transferDate.localeCompare(a.transferDate);
         if (dateCmp !== 0) return dateCmp;
         return b.createdAt.localeCompare(a.createdAt);
       }

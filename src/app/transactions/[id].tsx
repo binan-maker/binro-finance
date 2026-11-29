@@ -23,6 +23,7 @@ import { useTheme } from '@/hooks/use-theme';
 import { useAppStore } from '@/store/app-store';
 import type { Transaction } from '@/types/models';
 import { formatDateForDisplay, formatDateTimeForDisplay } from '@/utils/date';
+import { resolveTransactionAccountDisplay } from '@/utils/accountSelection';
 import { formatMoney } from '@/utils/money';
 
 export default function TransactionDetailsScreen() {
@@ -31,6 +32,8 @@ export default function TransactionDetailsScreen() {
   const { id } = useLocalSearchParams<{ id: string }>();
 
   const settings = useAppStore((s) => s.settings);
+  const accounts = useAppStore((s) => s.accounts);
+  const lastUsedAccountByTypeCurrency = useAppStore((s) => s.lastUsedAccountByTypeCurrency);
   const categories = useAppStore((s) => s.categories);
   const tags = useAppStore((s) => s.tags);
   const paymentMethods = useAppStore((s) => s.paymentMethods);
@@ -107,6 +110,10 @@ export default function TransactionDetailsScreen() {
   const category = loadedTx.categoryId
     ? categories.find((c) => c.id === loadedTx.categoryId)
     : undefined;
+  const linkedAccount = loadedTx.accountId
+    ? (accounts.find((a) => a.id === loadedTx.accountId) ?? null)
+    : null;
+  const accountDisplay = resolveTransactionAccountDisplay(loadedTx.accountId, linkedAccount);
   const attachedTags = tags.filter((t) => (loadedTx.tagIds ?? []).includes(t.id));
   const isIncome = loadedTx.type === 'income';
   const signedAmount = isIncome ? loadedTx.amountMinor : -loadedTx.amountMinor;
@@ -162,6 +169,8 @@ export default function TransactionDetailsScreen() {
           transactionId={loadedTx.id}
           defaultCurrencyCode={loadedTx.currencyCode}
           dateFormat={settings.dateFormat}
+          accounts={accounts}
+          lastUsedAccountByTypeCurrency={lastUsedAccountByTypeCurrency}
           categories={categories}
           tags={tags}
           paymentMethods={paymentMethods}
@@ -172,6 +181,7 @@ export default function TransactionDetailsScreen() {
             title: loadedTx.title,
             amountMinor: loadedTx.amountMinor,
             currencyCode: loadedTx.currencyCode,
+            accountId: loadedTx.accountId ?? null,
             categoryId: loadedTx.categoryId,
             paymentMethodId: loadedTx.paymentMethodId,
             paymentMethod: loadedTx.paymentMethod,
@@ -269,6 +279,8 @@ export default function TransactionDetailsScreen() {
         />
         <View style={[styles.divider, { backgroundColor: theme.border }]} />
         <DetailRow label="Currency" value={loadedTx.currencyCode} />
+        <View style={[styles.divider, { backgroundColor: theme.border }]} />
+        <DetailRow label="Account" value={accountDisplay.detailLabel} />
         <View style={[styles.divider, { backgroundColor: theme.border }]} />
         <DetailRow label="Payment Method" value={loadedTx.paymentMethod} />
 

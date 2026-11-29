@@ -47,6 +47,7 @@ export default function HomeScreen() {
   const categories = useAppStore((s) => s.categories);
   const currencies = useAppStore((s) => s.currencies);
   const transactions = useAppStore((s) => s.transactions);
+  const transfers = useAppStore((s) => s.transfers);
   const notifications = useAppStore((s) => s.notifications);
   const authUser = useAppStore((s) => s.authUser);
   const authBusy = useAppStore((s) => s.authBusy);
@@ -89,8 +90,8 @@ export default function HomeScreen() {
   );
 
   const accountSummary = useMemo(
-    () => summarizeCurrencyAccounts(accounts, transactions, activeCurrencyCode),
-    [accounts, transactions, activeCurrencyCode],
+    () => summarizeCurrencyAccounts(accounts, transactions, activeCurrencyCode, transfers),
+    [accounts, transactions, activeCurrencyCode, transfers],
   );
 
   const periodSummary = useMemo(
@@ -122,6 +123,10 @@ export default function HomeScreen() {
   const categoryMap = useMemo(
     () => new Map(categories.map((c) => [c.id, c])),
     [categories],
+  );
+  const accountMap = useMemo(
+    () => new Map(accounts.map((a) => [a.id, a])),
+    [accounts],
   );
 
   const recentTransactions = useMemo(
@@ -566,6 +571,8 @@ export default function HomeScreen() {
               key={tx.id}
               transaction={tx}
               category={tx.categoryId ? categoryMap.get(tx.categoryId) : undefined}
+              account={tx.accountId ? (accountMap.get(tx.accountId) ?? null) : null}
+              showAccountLabel
               catalog={currencies}
               subtitle={formatTransactionDateTimeRowLabel(
                 tx.transactionDate,

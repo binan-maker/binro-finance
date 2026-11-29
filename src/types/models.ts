@@ -35,6 +35,7 @@ export type SyncEntityType =
   | 'profile'
   | 'settings'
   | 'account'
+  | 'transfer'
   | 'category'
   | 'payment_method'
   | 'tag'
@@ -63,6 +64,21 @@ export interface Account {
   sortOrder: number;
   createdAt: string;
   updatedAt: string;
+}
+
+export type TransferKind = 'transfer' | 'credit_card_repayment';
+
+export interface Transfer {
+  id: string;
+  kind: TransferKind;
+  fromAccountId: string;
+  toAccountId: string;
+  amountMinor: number;
+  currencyCode: string;
+  transferDate: string; // YYYY-MM-DD
+  note: string | null;
+  createdAt: string; // ISO-8601 UTC timestamp
+  updatedAt: string; // ISO-8601 UTC timestamp
 }
 
 export type EntitlementTier = 'free' | 'pro';

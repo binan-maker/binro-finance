@@ -13,6 +13,7 @@ import {
   summarizeCurrencyAccounts,
 } from '@/services/calculations/financialCalculations';
 import type { BackupPayload } from '@/types/database';
+import type { Transaction } from '@/types/models';
 import { validateBackupPayload } from '@/utils/validation';
 
 function createBunSqliteAdapter(): SqlDatabaseAdapter {
@@ -107,7 +108,7 @@ describe('V6 Stage 1: Accounts Foundation (Migrations, Calculations, Repository,
     );
 
     const version = await runMigrations(v5Db);
-    expect(version).toBe(7);
+    expect(version).toBe(9);
 
     const v6Repos = createRepositories(async () => v5Db);
     const settings = await v6Repos.settings.get();
@@ -335,7 +336,7 @@ describe('V6 Stage 1: Accounts Foundation (Migrations, Calculations, Repository,
       accountId: cash.id,
     });
 
-    // Credit card: +25000 expense charge - 8000 refund credit => debt = 10000 + 25000 - 8000 = 27000
+    // Credit card: +25000 expense charge => debt = 10000 + 25000 = 35000
     await repos.transactions.create({
       type: 'expense',
       title: 'Flight',
@@ -345,17 +346,6 @@ describe('V6 Stage 1: Accounts Foundation (Migrations, Calculations, Repository,
       categoryNameSnapshot: 'Travel',
       paymentMethod: 'Card',
       transactionDate: '2026-11-22',
-      accountId: card.id,
-    });
-    await repos.transactions.create({
-      type: 'income',
-      title: 'Cashback',
-      amountMinor: 8000,
-      currencyCode: 'INR',
-      categoryId: 'cat-inc-other',
-      categoryNameSnapshot: 'Other Income',
-      paymentMethod: 'Card',
-      transactionDate: '2026-11-23',
       accountId: card.id,
     });
 
@@ -369,17 +359,41 @@ describe('V6 Stage 1: Accounts Foundation (Migrations, Calculations, Repository,
     expect(excludedSummary.assetBalanceMinor).toBe(90000);
 
     const cardSummary = calculateAccountBalanceSummary(card, transactions);
-    expect(cardSummary.debtMinor).toBe(27000);
+    expect(cardSummary.debtMinor).toBe(35000);
     expect(cardSummary.creditLimitMinor).toBe(500000);
     expect(cardSummary.assetBalanceMinor).toBe(0);
 
     const inrTotals = summarizeCurrencyAccounts(accounts, transactions, 'INR');
     // Assets: cash(75000) + savings(200000) = 275000 (excludedWallet 90000 & creditLimit 500000 omitted)
     expect(inrTotals.totalAssetsMinor).toBe(275000);
-    expect(inrTotals.totalDebtMinor).toBe(27000);
-    // Net position: 275000 - 27000 = 248000
-    expect(inrTotals.netPositionMinor).toBe(248000);
+    expect(inrTotals.totalDebtMinor).toBe(35000);
+    // Net position: 275000 - 35000 = 240000
+    expect(inrTotals.netPositionMinor).toBe(240000);
     expect(inrTotals.creditCardCount).toBe(1);
+
+    // Calculation engine also handles legacy/imported card credit reduction cleanly without DB income writes
+    const syntheticCardCreditTx: Transaction = {
+      id: 'synthetic-refund',
+      type: 'income',
+      title: 'Cashback',
+      amountMinor: 8000,
+      currencyCode: 'INR',
+      accountId: card.id,
+      categoryId: 'cat-inc-other',
+      categoryNameSnapshot: 'Other Income',
+      paymentMethodId: null,
+      paymentMethod: 'Card',
+      tagIds: [],
+      transactionDate: '2026-11-23',
+      note: null,
+      createdAt: '2026-11-23T00:00:00.000Z',
+      updatedAt: '2026-11-23T00:00:00.000Z',
+    };
+    const cardWithCreditSummary = calculateAccountBalanceSummary(card, [
+      ...transactions,
+      syntheticCardCreditTx,
+    ]);
+    expect(cardWithCreditSummary.debtMinor).toBe(27000);
 
     // USD remains strictly isolated
     const byCurrency = summarizeAccountsByCurrency(accounts, transactions, 'INR');
@@ -472,7 +486,7 @@ describe('V6 Stage 1: Accounts Foundation (Migrations, Calculations, Repository,
     });
 
     const exported = await repos.backup.exportAll('6.0.0');
-    expect(exported.schemaVersion).toBe(6);
+    expect(exported.schemaVersion).toBe(7);
     expect(exported.accounts?.length).toBe(3);
     expect(validateBackupPayload(exported).valid).toBe(true);
 
@@ -670,13 +684,14 @@ describe('V6 Stage 1: Accounts Foundation (Migrations, Calculations, Repository,
     expect(verifySql).toContain('public.accounts');
     expect(verifySql).toContain('fk_transactions_account_same_user');
 
-    // Stage 1 boundaries: TransactionForm does NOT have account selector; UI routes exist & Settings exposes Accounts
+    // Stage 2 UI boundaries: TransactionForm integrates accountId + AccountPickerModal; UI routes exist & Settings exposes Accounts
     const txForm = fs.readFileSync(
       path.join(repoRoot, 'src', 'components', 'forms', 'TransactionForm.tsx'),
       'utf8',
     );
-    expect(txForm).not.toContain('accountId');
-    expect(txForm).not.toContain('Select Account');
+    expect(txForm).toContain('accountId');
+    expect(txForm).toContain('Select Account');
+    expect(txForm).toContain('AccountPickerModal');
 
     const settingsScreen = fs.readFileSync(
       path.join(repoRoot, 'src', 'app', '(tabs)', 'settings.tsx'),
@@ -823,7 +838,7 @@ describe('V6 Stage 1: Accounts Foundation (Migrations, Calculations, Repository,
     );
 
     const upgradedVersion = await runMigrations(v6Db);
-    expect(upgradedVersion).toBe(7);
+    expect(upgradedVersion).toBe(9);
 
     const v7Repos = createRepositories(async () => v6Db);
     const repairedCard = await v7Repos.accounts.getById('bad-v6-card');
@@ -869,7 +884,7 @@ describe('V6 Stage 1: Accounts Foundation (Migrations, Calculations, Repository,
       repos.accounts.update(deletableCash.id, { type: 'credit_card' }),
     );
 
-    // 2. Credit surplus math: overpayment preserves Assets - Debt === Net Position
+    // 2. Credit surplus math: overpayment preserves Assets - Debt === Net Position in pure calculation engine
     const cash = (await repos.accounts.getDefaultByCurrency('INR'))!;
     await repos.accounts.update(cash.id, { openingBalanceMinor: 10000 });
     const surplusCard = await repos.accounts.create({
@@ -879,20 +894,26 @@ describe('V6 Stage 1: Accounts Foundation (Migrations, Calculations, Repository,
       openingDebtMinor: 5000,
       creditLimitMinor: 100000,
     });
-    await repos.transactions.create({
+    const legacySurplusTx: Transaction = {
+      id: 'legacy-surplus-tx',
       type: 'income',
       title: 'Refund Exceeding Balance',
       amountMinor: 12000,
       currencyCode: 'INR',
+      accountId: surplusCard.id,
       categoryId: 'cat-inc-other',
       categoryNameSnapshot: 'Other Income',
+      paymentMethodId: null,
       paymentMethod: 'Card',
+      tagIds: [],
       transactionDate: '2026-11-29',
-      accountId: surplusCard.id,
-    });
+      note: null,
+      createdAt: '2026-11-29T00:00:00.000Z',
+      updatedAt: '2026-11-29T00:00:00.000Z',
+    };
 
     const allAccounts = await repos.accounts.getAll();
-    const allTxs = await repos.transactions.getAll();
+    const allTxs = [...(await repos.transactions.getAll()), legacySurplusTx];
     const cardSummary = calculateAccountBalanceSummary(surplusCard, allTxs);
     expect(cardSummary.debtMinor).toBe(0);
     expect(cardSummary.creditSurplusMinor).toBe(7000);

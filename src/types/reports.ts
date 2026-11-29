@@ -200,6 +200,8 @@ export interface AccountBalanceSummary {
   creditLimitMinor: number | null;
   totalIncomeMinor: number;
   totalExpensesMinor: number;
+  outgoingTransfersMinor: number;
+  incomingTransfersMinor: number;
   netMovementMinor: number;
   transactionCount: number;
   assetBalanceMinor: number;

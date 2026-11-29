@@ -21,6 +21,7 @@ import type {
   TagRow,
   TransactionRow,
   TransactionTagRow,
+  TransferRow,
 } from '@/types/database';
 
 import {
@@ -31,6 +32,7 @@ import {
   mapPaymentMethodRow,
   mapTagRow,
   mapTransactionRow,
+  mapTransferRow,
 } from './mappers';
 import { SQLiteSettingsRepository } from './settingsRepository';
 import { SQLiteSyncRepository, trackLocalMediaPendingUpload } from './syncRepository';
@@ -65,6 +67,9 @@ export class SQLiteBackupRepository implements IBackupRepository {
     const transactionRows = await db.getAllAsync<TransactionRow>(
       'SELECT * FROM transactions WHERE deleted_at IS NULL ORDER BY transaction_date DESC, created_at DESC',
     );
+    const transferRows = await db.getAllAsync<TransferRow>(
+      'SELECT * FROM transfers WHERE deleted_at IS NULL ORDER BY transfer_date DESC, created_at DESC',
+    );
     const txTagRows = await db.getAllAsync<TransactionTagRow>(
       'SELECT transaction_id, tag_id FROM transaction_tags WHERE deleted_at IS NULL',
     );
@@ -80,7 +85,7 @@ export class SQLiteBackupRepository implements IBackupRepository {
     }
 
     return {
-      schemaVersion: 6,
+      schemaVersion: 7,
       exportedAt: new Date().toISOString(),
       appVersion,
       settings,
@@ -92,6 +97,7 @@ export class SQLiteBackupRepository implements IBackupRepository {
       transactions: transactionRows.map((row) =>
         mapTransactionRow(row, settings.currencyCode, tagsByTx.get(row.id) ?? []),
       ),
+      transfers: transferRows.map(mapTransferRow),
       notifications: notificationRows.map(mapNotificationRow),
     };
   }
@@ -104,6 +110,8 @@ export class SQLiteBackupRepository implements IBackupRepository {
     const result: RestoreResult = {
       accountsInserted: 0,
       accountsSkipped: 0,
+      transfersInserted: 0,
+      transfersSkipped: 0,
       categoriesInserted: 0,
       categoriesSkipped: 0,
       tagsInserted: 0,
@@ -129,6 +137,7 @@ export class SQLiteBackupRepository implements IBackupRepository {
         await db.runAsync('DELETE FROM media_sync_map');
         await db.runAsync('DELETE FROM sync_outbox');
         await db.runAsync('DELETE FROM transaction_tags');
+        await db.runAsync('DELETE FROM transfers');
         await db.runAsync('DELETE FROM transactions');
         await db.runAsync('DELETE FROM budgets');
         await db.runAsync('DELETE FROM tags');
@@ -415,10 +424,11 @@ export class SQLiteBackupRepository implements IBackupRepository {
 
       // 3b. Accounts (V6 payloads) + Legacy V1..V5 default Cash reconstruction
       const existingAccRows = await db.getAllAsync<
-        Pick<AccountRow, 'id' | 'name' | 'currency_code' | 'is_default'>
-      >('SELECT id, name, currency_code, is_default FROM accounts WHERE deleted_at IS NULL');
+        Pick<AccountRow, 'id' | 'name' | 'type' | 'currency_code' | 'is_default'>
+      >('SELECT id, name, type, currency_code, is_default FROM accounts WHERE deleted_at IS NULL');
       const existingAccountIds = new Set<string>();
       const existingAccountCurrency = new Map<string, string>();
+      const existingAccountType = new Map<string, AccountRow['type']>();
       const accountByNameCurrency = new Map<string, string>();
       const defaultCurrencySet = new Set<string>();
 
@@ -426,6 +436,7 @@ export class SQLiteBackupRepository implements IBackupRepository {
         const cur = row.currency_code.trim().toUpperCase();
         existingAccountIds.add(row.id);
         existingAccountCurrency.set(row.id, cur);
+        existingAccountType.set(row.id, row.type);
         accountByNameCurrency.set(`${cur}:${row.name.trim().toLowerCase()}`, row.id);
         if (row.is_default === 1) {
           defaultCurrencySet.add(cur);
@@ -517,6 +528,7 @@ export class SQLiteBackupRepository implements IBackupRepository {
         if (res.changes > 0) {
           existingAccountIds.add(acc.id);
           existingAccountCurrency.set(acc.id, accCurrency);
+          existingAccountType.set(acc.id, acc.type);
           accountByNameCurrency.set(nameKey, acc.id);
           accountIdMap.set(acc.id, acc.id);
           if (shouldBeDefault) {
@@ -558,6 +570,7 @@ export class SQLiteBackupRepository implements IBackupRepository {
           });
           existingAccountIds.add(createdId);
           existingAccountCurrency.set(createdId, cur);
+          existingAccountType.set(createdId, 'cash');
           defaultCurrencySet.add(cur);
         }
       }
@@ -712,9 +725,12 @@ export class SQLiteBackupRepository implements IBackupRepository {
         let resolvedAccountId: string | null = null;
         if (tx.accountId) {
           const mappedAcc = accountIdMap.get(tx.accountId) ?? tx.accountId;
+          const mappedType = existingAccountType.get(mappedAcc);
+          const violatesCreditIncome = tx.type === 'income' && mappedType === 'credit_card';
           if (
             existingAccountIds.has(mappedAcc) &&
-            existingAccountCurrency.get(mappedAcc) === txCurrency
+            existingAccountCurrency.get(mappedAcc) === txCurrency &&
+            !violatesCreditIncome
           ) {
             resolvedAccountId = mappedAcc;
           }
@@ -727,6 +743,7 @@ export class SQLiteBackupRepository implements IBackupRepository {
           });
           existingAccountIds.add(resolvedAccountId);
           existingAccountCurrency.set(resolvedAccountId, txCurrency);
+          existingAccountType.set(resolvedAccountId, 'cash');
           defaultCurrencySet.add(txCurrency);
         }
 
@@ -787,6 +804,70 @@ export class SQLiteBackupRepository implements IBackupRepository {
         }
       }
 
+      // 5b. Transfers & Credit-Card Repayments
+      for (const tr of payload.transfers ?? []) {
+        const mappedFromId = accountIdMap.get(tr.fromAccountId) ?? tr.fromAccountId;
+        const mappedToId = accountIdMap.get(tr.toAccountId) ?? tr.toAccountId;
+        const trCurrency = tr.currencyCode.trim().toUpperCase();
+        const fromType = existingAccountType.get(mappedFromId);
+        const toType = existingAccountType.get(mappedToId);
+
+        const accountsExist =
+          existingAccountIds.has(mappedFromId) &&
+          existingAccountIds.has(mappedToId) &&
+          mappedFromId !== mappedToId;
+        const currenciesMatch =
+          existingAccountCurrency.get(mappedFromId) === trCurrency &&
+          existingAccountCurrency.get(mappedToId) === trCurrency;
+        const validTypes =
+          fromType !== 'credit_card' &&
+          (tr.kind === 'transfer' ? toType !== 'credit_card' : toType === 'credit_card');
+
+        if (
+          !accountsExist ||
+          !currenciesMatch ||
+          !validTypes ||
+          !Number.isSafeInteger(tr.amountMinor) ||
+          tr.amountMinor <= 0
+        ) {
+          result.transfersSkipped = (result.transfersSkipped ?? 0) + 1;
+          continue;
+        }
+
+        const res = await db.runAsync(
+          `INSERT INTO transfers (
+            id, kind, from_account_id, to_account_id, amount_minor,
+            currency_code, transfer_date, note, deleted_at, created_at, updated_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?)
+          ON CONFLICT(id) DO UPDATE SET
+            kind = excluded.kind,
+            from_account_id = excluded.from_account_id,
+            to_account_id = excluded.to_account_id,
+            amount_minor = excluded.amount_minor,
+            currency_code = excluded.currency_code,
+            transfer_date = excluded.transfer_date,
+            note = excluded.note,
+            deleted_at = NULL,
+            updated_at = excluded.updated_at
+          WHERE transfers.deleted_at IS NOT NULL`,
+          tr.id,
+          tr.kind,
+          mappedFromId,
+          mappedToId,
+          tr.amountMinor,
+          trCurrency,
+          tr.transferDate,
+          tr.note ?? null,
+          tr.createdAt,
+          tr.updatedAt,
+        );
+        if (res.changes > 0) {
+          result.transfersInserted = (result.transfersInserted ?? 0) + 1;
+        } else {
+          result.transfersSkipped = (result.transfersSkipped ?? 0) + 1;
+        }
+      }
+
       // 6. Notifications (optional)
       for (const n of payload.notifications ?? []) {
         await db.runAsync(
@@ -821,6 +902,7 @@ export class SQLiteBackupRepository implements IBackupRepository {
       await db.runAsync('DELETE FROM media_sync_map');
       await db.runAsync('DELETE FROM sync_outbox');
       await db.runAsync('DELETE FROM transaction_tags');
+      await db.runAsync('DELETE FROM transfers');
       await db.runAsync('DELETE FROM transactions');
       await db.runAsync('DELETE FROM budgets');
       await db.runAsync('DELETE FROM tags');

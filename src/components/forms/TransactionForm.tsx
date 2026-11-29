@@ -25,16 +25,23 @@ import { Radius, Spacing } from '@/constants/theme';
 import { useTheme } from '@/hooks/use-theme';
 import { type TransactionDraft, useAppStore } from '@/store/app-store';
 import type {
+  Account,
   Category,
   DateFormatPreference,
   PaymentMethodRecord,
   Tag,
   TransactionType,
 } from '@/types/models';
+import {
+  ACCOUNT_TYPE_LABELS,
+  isAccountEligibleForTransaction,
+  resolvePreferredAccountForTransaction,
+} from '@/utils/accountSelection';
 import { getTodayISODate, isValidISODate } from '@/utils/date';
 import { formatMinorToMajorInput, parseMajorToMinor } from '@/utils/money';
 import { validateTransactionInput } from '@/utils/validation';
 
+import { AccountPickerModal } from './AccountPickerModal';
 import { CategoryPickerModal } from './CategoryPickerModal';
 import { DatePickerField } from './DatePickerField';
 import { TagSelectionModal } from './TagSelectionModal';
@@ -44,6 +51,7 @@ export interface TransactionFormValues {
   title: string;
   amountMinor: number;
   currencyCode: string;
+  accountId: string;
   categoryId: string;
   categoryNameSnapshot: string;
   paymentMethodId: string | null;
@@ -57,6 +65,8 @@ interface TransactionFormProps {
   transactionId?: string;
   defaultCurrencyCode: string;
   dateFormat: DateFormatPreference;
+  accounts: readonly Account[];
+  lastUsedAccountByTypeCurrency?: Readonly<Record<string, string>>;
   categories: readonly Category[];
   tags: readonly Tag[];
   paymentMethods: readonly PaymentMethodRecord[];
@@ -67,6 +77,7 @@ interface TransactionFormProps {
     title?: string;
     amountMinor?: number;
     currencyCode?: string;
+    accountId?: string | null;
     categoryId?: string | null;
     paymentMethodId?: string | null;
     paymentMethod?: string;
@@ -84,6 +95,8 @@ export function TransactionForm({
   transactionId,
   defaultCurrencyCode,
   dateFormat,
+  accounts,
+  lastUsedAccountByTypeCurrency,
   categories,
   tags,
   paymentMethods,
@@ -102,6 +115,7 @@ export function TransactionForm({
   const transactionDraft = useAppStore((s) => s.transactionDraft);
   const setTransactionDraft = useAppStore((s) => s.setTransactionDraft);
   const patchTransactionDraft = useAppStore((s) => s.patchTransactionDraft);
+  const setAccountDraftCurrency = useAppStore((s) => s.setAccountDraftCurrency);
 
   const activeDraft =
     transactionDraft &&
@@ -114,12 +128,32 @@ export function TransactionForm({
 
   const initialCurrencyCode =
     activeDraft?.currencyCode ?? initialValues?.currencyCode ?? defaultCurrencyCode;
+  const allowArchivedAccountId = isEditing ? (initialValues?.accountId ?? null) : null;
+  const initialType: TransactionType =
+    activeDraft?.type ?? initialValues?.type ?? 'expense';
 
   const [step, setStep] = useState<1 | 2>(activeDraft?.step ?? 1);
-  const [type, setType] = useState<TransactionType>(
-    activeDraft?.type ?? initialValues?.type ?? 'expense',
-  );
+  const [type, setType] = useState<TransactionType>(initialType);
   const [currencyCode, setCurrencyCode] = useState(initialCurrencyCode);
+  const [accountId, setAccountId] = useState<string | null>(() => {
+    if (activeDraft) {
+      return activeDraft.accountId;
+    }
+    if (isEditing && initialValues?.accountId) {
+      return initialValues.accountId;
+    }
+    return (
+      resolvePreferredAccountForTransaction({
+        accounts,
+        type: initialType,
+        currencyCode: initialCurrencyCode,
+        currentAccountId: initialValues?.accountId ?? null,
+        lastUsedAccountByTypeCurrency,
+        allowArchivedAccountId,
+        preferLastUsedFirst: true,
+      })?.id ?? null
+    );
+  });
   const [amountText, setAmountText] = useState(
     activeDraft?.amountText ??
       (initialValues?.amountMinor
@@ -159,12 +193,14 @@ export function TransactionForm({
   const [stepError, setStepError] = useState<string | null>(null);
   const [submitting, setSubmitting] = useState(false);
 
+  const [accountModalVisible, setAccountModalVisible] = useState(false);
   const [categoryModalVisible, setCategoryModalVisible] = useState(false);
   const [tagModalVisible, setTagModalVisible] = useState(false);
 
   // Reflect draft mutations from dedicated full-screen pickers (/currency & /payment-methods/select)
   const effectiveCurrencyCode =
     !isEditing && activeDraft?.currencyCode ? activeDraft.currencyCode : currencyCode;
+  const requestedAccountId = activeDraft ? activeDraft.accountId : accountId;
   const effectivePaymentMethodId = activeDraft
     ? activeDraft.paymentMethodId
     : paymentMethodId;
@@ -235,6 +271,26 @@ export function TransactionForm({
     [paymentMethods, effectivePaymentMethodId, effectivePaymentMethodName],
   );
 
+  const effectiveAccount = useMemo(
+    () =>
+      resolvePreferredAccountForTransaction({
+        accounts,
+        type,
+        currencyCode: effectiveCurrencyCode,
+        currentAccountId: requestedAccountId,
+        lastUsedAccountByTypeCurrency,
+        allowArchivedAccountId,
+      }),
+    [
+      accounts,
+      type,
+      effectiveCurrencyCode,
+      requestedAccountId,
+      lastUsedAccountByTypeCurrency,
+      allowArchivedAccountId,
+    ],
+  );
+
   const buildDraftSnapshot = (
     overrides?: Partial<TransactionDraft>,
   ): TransactionDraft => ({
@@ -244,6 +300,7 @@ export function TransactionForm({
     type,
     amountText,
     currencyCode: effectiveCurrencyCode,
+    accountId: effectiveAccount?.id ?? requestedAccountId ?? null,
     title,
     categoryId: effectiveCategory?.id ?? categoryId,
     tagIds: selectedTagIds,
@@ -275,6 +332,12 @@ export function TransactionForm({
     router.push('/payment-methods/select');
   };
 
+  const openAccountsPage = () => {
+    setAccountDraftCurrency(effectiveCurrencyCode);
+    setTransactionDraft(buildDraftSnapshot());
+    router.push('/accounts');
+  };
+
   const handleTypeChange = (nextType: TransactionType) => {
     setType(nextType);
     const firstForType = categories.find(
@@ -282,8 +345,23 @@ export function TransactionForm({
     );
     const nextCatId = firstForType?.id ?? null;
     setCategoryId(nextCatId);
+    const nextPreferredAccount = resolvePreferredAccountForTransaction({
+      accounts,
+      type: nextType,
+      currencyCode: effectiveCurrencyCode,
+      currentAccountId: effectiveAccount?.id ?? requestedAccountId ?? null,
+      lastUsedAccountByTypeCurrency,
+      allowArchivedAccountId,
+      preferLastUsedFirst: true,
+    });
+    const nextAccountId = nextPreferredAccount?.id ?? null;
+    setAccountId(nextAccountId);
     setStepError(null);
-    syncDraftPatch({ type: nextType, categoryId: nextCatId });
+    syncDraftPatch({
+      type: nextType,
+      categoryId: nextCatId,
+      accountId: nextAccountId,
+    });
   };
 
   const handleToggleTag = (tagId: string) => {
@@ -326,6 +404,8 @@ export function TransactionForm({
       title,
       rawAmount: amountText,
       currencyCode: effectiveCurrencyCode,
+      accountId: effectiveAccount?.id ?? null,
+      requireAccount: true,
       categoryId: effectiveCategory?.id ?? null,
       transactionDate,
       paymentMethod: effectivePaymentMethodName,
@@ -334,6 +414,18 @@ export function TransactionForm({
 
     if (!validation.valid || !validation.value) {
       setStepError(validation.error ?? 'Please check all required fields.');
+      return;
+    }
+
+    if (
+      !effectiveAccount ||
+      !isAccountEligibleForTransaction(effectiveAccount, {
+        type,
+        currencyCode: currency.code,
+        allowArchivedAccountId,
+      })
+    ) {
+      setStepError(`Please select an eligible ${currency.code} account.`);
       return;
     }
 
@@ -350,6 +442,7 @@ export function TransactionForm({
         title: validation.value.title,
         amountMinor: validation.value.amountMinor,
         currencyCode: currency.code,
+        accountId: effectiveAccount.id,
         categoryId: effectiveCategory.id,
         categoryNameSnapshot: effectiveCategory.name,
         paymentMethodId: effectivePaymentMethodId,
@@ -641,6 +734,55 @@ export function TransactionForm({
                 </Pressable>
               </View>
 
+              {/* Account selector */}
+              <View style={styles.selectorField}>
+                <Text style={[styles.fieldLabel, { color: theme.text }]}>Account</Text>
+                <Pressable
+                  onPress={() => setAccountModalVisible(true)}
+                  accessibilityRole="button"
+                  accessibilityLabel="Select Account"
+                  style={[
+                    styles.selectorButton,
+                    {
+                      backgroundColor: theme.surface,
+                      borderColor: !effectiveAccount ? theme.danger : theme.border,
+                    },
+                  ]}>
+                  {effectiveAccount ? (
+                    <View style={styles.selectorLeft}>
+                      <CategoryIcon
+                        icon={effectiveAccount.icon}
+                        color={effectiveAccount.color}
+                        size={28}
+                      />
+                      <View style={styles.accountTextWrap}>
+                        <Text
+                          style={[styles.selectorValue, { color: theme.text }]}
+                          numberOfLines={1}>
+                          {effectiveAccount.name}
+                        </Text>
+                        <Text style={[styles.accountTypeSub, { color: theme.textMuted }]}>
+                          {ACCOUNT_TYPE_LABELS[effectiveAccount.type]}
+                          {effectiveAccount.isArchived ? ' · Archived' : ''}
+                        </Text>
+                      </View>
+                    </View>
+                  ) : (
+                    <Text style={[styles.selectorPlaceholder, { color: theme.danger }]}>
+                      Select eligible {currency.code} account
+                    </Text>
+                  )}
+                  <Ionicons name="chevron-down" size={18} color={theme.textMuted} />
+                </Pressable>
+                {!effectiveAccount ? (
+                  <Pressable onPress={openAccountsPage} hitSlop={4}>
+                    <Text style={[styles.accountHelperLink, { color: theme.primary }]}>
+                      No eligible {currency.code} account found. Tap to create one.
+                    </Text>
+                  </Pressable>
+                ) : null}
+              </View>
+
               {/* Payment method selector */}
               <View style={styles.selectorField}>
                 <Text style={[styles.fieldLabel, { color: theme.text }]}>
@@ -717,6 +859,22 @@ export function TransactionForm({
           </View>
         </View>
       )}
+
+      <AccountPickerModal
+        visible={accountModalVisible}
+        type={type}
+        currencyCode={currency.code}
+        accounts={accounts}
+        selectedId={effectiveAccount?.id ?? null}
+        allowArchivedAccountId={allowArchivedAccountId}
+        onSelect={(acc) => {
+          setAccountId(acc.id);
+          syncDraftPatch({ accountId: acc.id });
+          if (stepError) setStepError(null);
+        }}
+        onCreateAccountPress={openAccountsPage}
+        onClose={() => setAccountModalVisible(false)}
+      />
 
       <CategoryPickerModal
         visible={categoryModalVisible}
@@ -864,6 +1022,19 @@ const styles = StyleSheet.create({
   selectorValue: {
     fontSize: 15,
     fontWeight: '500',
+  },
+  accountTextWrap: {
+    flex: 1,
+    gap: 1,
+  },
+  accountTypeSub: {
+    fontSize: 12,
+    fontWeight: '500',
+  },
+  accountHelperLink: {
+    fontSize: 12,
+    fontWeight: '600',
+    paddingTop: 2,
   },
   selectorPlaceholder: {
     fontSize: 15,

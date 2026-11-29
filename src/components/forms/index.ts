@@ -1,3 +1,4 @@
+export { AccountPickerModal } from './AccountPickerModal';
 export { CategoryPickerModal } from './CategoryPickerModal';
 export { DatePickerField } from './DatePickerField';
 export { DateRangePicker } from './DateRangePicker';

@@ -53,6 +53,7 @@ import type {
   CreatePaymentMethodInput,
   CreateTagInput,
   CreateTransactionInput,
+  CreateTransferInput,
   RestoreResult,
   UpdateAccountInput,
   UpdateCategoryInput,
@@ -60,6 +61,7 @@ import type {
   UpdateSettingsInput,
   UpdateTagInput,
   UpdateTransactionInput,
+  UpdateTransferInput,
   UpsertBudgetInput,
 } from '@/types/database';
 import type {
@@ -73,9 +75,14 @@ import type {
   Tag,
   Transaction,
   TransactionType,
+  Transfer,
   UserEntitlement,
 } from '@/types/models';
 import type { TransactionFilterState } from '@/types/reports';
+import {
+  buildAccountPreferenceKey,
+  parseLastUsedAccountMap,
+} from '@/utils/accountSelection';
 import { addDaysToISODate, getTodayISODate, parseISODateParts } from '@/utils/date';
 import { formatMoney } from '@/utils/money';
 import { reconcileLocalAndRemoteProfile } from '@/utils/profile';
@@ -83,6 +90,8 @@ import { reconcileLocalAndRemoteProfile } from '@/utils/profile';
 const HOME_SIGNIN_REMINDER_DISMISSED_KEY = 'binro_home_signin_reminder_dismissed';
 const TRANSACTIONS_SIGNIN_REMINDER_DISMISSED_KEY =
   'binro_transactions_signin_reminder_dismissed';
+const LAST_USED_ACCOUNT_BY_TYPE_CURRENCY_KEY =
+  'binro_last_used_account_by_type_currency';
 
 export interface TransactionDraft {
   mode: 'create' | 'edit';
@@ -91,6 +100,7 @@ export interface TransactionDraft {
   type: TransactionType;
   amountText: string;
   currencyCode: string;
+  accountId: string | null;
   title: string;
   categoryId: string | null;
   tagIds: string[];
@@ -175,6 +185,7 @@ interface AppStoreState {
   paymentMethods: PaymentMethodRecord[];
   currencies: CurrencyConfig[];
   transactions: Transaction[];
+  transfers: Transfer[];
   budgets: Budget[];
   notifications: AppNotification[];
   transactionFilters: TransactionFilterState;
@@ -191,6 +202,7 @@ interface AppStoreState {
   accountSwitchConflict: AccountSwitchConflict | null;
   homeSignInReminderDismissed: boolean;
   transactionsSignInReminderDismissed: boolean;
+  lastUsedAccountByTypeCurrency: Record<string, string>;
 
   initializeApp: () => Promise<void>;
   refreshData: () => Promise<void>;
@@ -222,6 +234,10 @@ interface AppStoreState {
   createTransaction: (input: CreateTransactionInput) => Promise<Transaction>;
   updateTransaction: (id: string, input: UpdateTransactionInput) => Promise<Transaction>;
   deleteTransaction: (id: string) => Promise<void>;
+
+  createTransfer: (input: CreateTransferInput) => Promise<Transfer>;
+  updateTransfer: (id: string, input: UpdateTransferInput) => Promise<Transfer>;
+  deleteTransfer: (id: string) => Promise<void>;
 
   createCategory: (input: CreateCategoryInput) => Promise<Category>;
   updateCategory: (id: string, input: UpdateCategoryInput) => Promise<Category>;
@@ -273,6 +289,7 @@ async function loadSnapshot() {
     paymentMethods,
     cachedCurrencies,
     transactions,
+    transfers,
     budgets,
     notifications,
     syncState,
@@ -286,6 +303,7 @@ async function loadSnapshot() {
     repositories.paymentMethods.getAll({ includeArchived: true }),
     repositories.currencies.getAll(),
     repositories.transactions.getAll(),
+    repositories.transfers.getAll(),
     repositories.budgets.getAll(),
     repositories.notifications.getAll(),
     repositories.sync.getSyncState(),
@@ -305,6 +323,7 @@ async function loadSnapshot() {
     paymentMethods,
     currencies,
     transactions,
+    transfers,
     budgets,
     notifications,
     syncState,
@@ -332,6 +351,7 @@ export const useAppStore = create<AppStoreState>((set, get) => {
     paymentMethods: [],
     currencies: [...FALLBACK_CURRENCIES],
     transactions: [],
+    transfers: [],
     budgets: [],
     notifications: [],
     transactionFilters: createDefaultTransactionFilters(),
@@ -348,6 +368,7 @@ export const useAppStore = create<AppStoreState>((set, get) => {
     accountSwitchConflict: null,
     homeSignInReminderDismissed: false,
     transactionsSignInReminderDismissed: false,
+    lastUsedAccountByTypeCurrency: {},
 
     initializeApp: async () => {
       if (get().isLoading) return;
@@ -359,15 +380,18 @@ export const useAppStore = create<AppStoreState>((set, get) => {
 
         let homeDismissed = false;
         let txDismissed = false;
+        let lastUsedAccountByTypeCurrency: Record<string, string> = {};
         try {
-          const [rawHome, rawTx] = await Promise.all([
+          const [rawHome, rawTx, rawLastUsedAccounts] = await Promise.all([
             AsyncStorage.getItem(HOME_SIGNIN_REMINDER_DISMISSED_KEY),
             AsyncStorage.getItem(TRANSACTIONS_SIGNIN_REMINDER_DISMISSED_KEY),
+            AsyncStorage.getItem(LAST_USED_ACCOUNT_BY_TYPE_CURRENCY_KEY),
           ]);
           homeDismissed = rawHome === 'true';
           txDismissed = rawTx === 'true';
+          lastUsedAccountByTypeCurrency = parseLastUsedAccountMap(rawLastUsedAccounts);
         } catch {
-          // Default to visible when local preference storage is unavailable
+          // Default to visible / empty when local preference storage is unavailable
         }
 
         // Only detect device currency on first launch when no saved preference exists
@@ -392,6 +416,7 @@ export const useAppStore = create<AppStoreState>((set, get) => {
           isLoading: false,
           homeSignInReminderDismissed: homeDismissed,
           transactionsSignInReminderDismissed: txDismissed,
+          lastUsedAccountByTypeCurrency,
           ...snapshot,
         });
 
@@ -619,7 +644,33 @@ export const useAppStore = create<AppStoreState>((set, get) => {
         repositories.accounts.getAll({ includeArchived: true }),
         repositories.sync.getPendingOutboxCount(),
       ]);
-      set({ transactions, accounts, pendingOutboxCount });
+
+      let nextLastUsedMap = get().lastUsedAccountByTypeCurrency;
+      if (created.accountId) {
+        const usedAccount = accounts.find((acc) => acc.id === created.accountId);
+        if (usedAccount && !usedAccount.isArchived) {
+          const prefKey = buildAccountPreferenceKey(created.type, created.currencyCode);
+          nextLastUsedMap = {
+            ...nextLastUsedMap,
+            [prefKey]: created.accountId,
+          };
+          try {
+            await AsyncStorage.setItem(
+              LAST_USED_ACCOUNT_BY_TYPE_CURRENCY_KEY,
+              JSON.stringify(nextLastUsedMap),
+            );
+          } catch {
+            // Non-fatal preference persistence failure
+          }
+        }
+      }
+
+      set({
+        transactions,
+        accounts,
+        pendingOutboxCount,
+        lastUsedAccountByTypeCurrency: nextLastUsedMap,
+      });
 
       void trackAnalyticsEvent('transaction_created', {
         tx_type: created.type,
@@ -692,11 +743,47 @@ export const useAppStore = create<AppStoreState>((set, get) => {
 
     deleteTransaction: async (id) => {
       await repositories.transactions.delete(id);
-      const [transactions, pendingOutboxCount] = await Promise.all([
+      const [transactions, accounts, pendingOutboxCount] = await Promise.all([
         repositories.transactions.getAll(),
+        repositories.accounts.getAll({ includeArchived: true }),
         repositories.sync.getPendingOutboxCount(),
       ]);
-      set({ transactions, pendingOutboxCount });
+      set({ transactions, accounts, pendingOutboxCount });
+      scheduleBackgroundSync();
+    },
+
+    createTransfer: async (input) => {
+      const created = await repositories.transfers.create(input);
+      const [transfers, accounts, pendingOutboxCount] = await Promise.all([
+        repositories.transfers.getAll(),
+        repositories.accounts.getAll({ includeArchived: true }),
+        repositories.sync.getPendingOutboxCount(),
+      ]);
+      set({ transfers, accounts, pendingOutboxCount });
+      scheduleBackgroundSync();
+      return created;
+    },
+
+    updateTransfer: async (id, input) => {
+      const updated = await repositories.transfers.update(id, input);
+      const [transfers, accounts, pendingOutboxCount] = await Promise.all([
+        repositories.transfers.getAll(),
+        repositories.accounts.getAll({ includeArchived: true }),
+        repositories.sync.getPendingOutboxCount(),
+      ]);
+      set({ transfers, accounts, pendingOutboxCount });
+      scheduleBackgroundSync();
+      return updated;
+    },
+
+    deleteTransfer: async (id) => {
+      await repositories.transfers.delete(id);
+      const [transfers, accounts, pendingOutboxCount] = await Promise.all([
+        repositories.transfers.getAll(),
+        repositories.accounts.getAll({ includeArchived: true }),
+        repositories.sync.getPendingOutboxCount(),
+      ]);
+      set({ transfers, accounts, pendingOutboxCount });
       scheduleBackgroundSync();
     },
 
@@ -865,6 +952,7 @@ export const useAppStore = create<AppStoreState>((set, get) => {
           await Promise.all([
             AsyncStorage.removeItem(HOME_SIGNIN_REMINDER_DISMISSED_KEY),
             AsyncStorage.removeItem(TRANSACTIONS_SIGNIN_REMINDER_DISMISSED_KEY),
+            AsyncStorage.removeItem(LAST_USED_ACCOUNT_BY_TYPE_CURRENCY_KEY),
           ]);
         } catch {
           // Non-fatal
@@ -893,6 +981,7 @@ export const useAppStore = create<AppStoreState>((set, get) => {
           transactionFilters: createDefaultTransactionFilters(),
           homeSignInReminderDismissed: false,
           transactionsSignInReminderDismissed: false,
+          lastUsedAccountByTypeCurrency: {},
           isLoading: false,
         });
       } catch {
@@ -1053,6 +1142,11 @@ export const useAppStore = create<AppStoreState>((set, get) => {
           await repositories.notifications.create(notifDecision);
         }
 
+        try {
+          await AsyncStorage.removeItem(LAST_USED_ACCOUNT_BY_TYPE_CURRENCY_KEY);
+        } catch {
+          // Non-fatal
+        }
         const [snapshot, entitlement] = await Promise.all([
           loadSnapshot(),
           refreshUserEntitlement(conflict.newProfile.userId),
@@ -1062,6 +1156,7 @@ export const useAppStore = create<AppStoreState>((set, get) => {
           entitlement,
           authUser: conflict.newProfile,
           accountSwitchConflict: null,
+          lastUsedAccountByTypeCurrency: {},
         });
       } finally {
         set({ authBusy: false });
@@ -1168,6 +1263,7 @@ export const useAppStore = create<AppStoreState>((set, get) => {
           await Promise.all([
             AsyncStorage.removeItem(HOME_SIGNIN_REMINDER_DISMISSED_KEY),
             AsyncStorage.removeItem(TRANSACTIONS_SIGNIN_REMINDER_DISMISSED_KEY),
+            AsyncStorage.removeItem(LAST_USED_ACCOUNT_BY_TYPE_CURRENCY_KEY),
           ]);
         } catch {
           // Non-fatal
@@ -1200,6 +1296,7 @@ export const useAppStore = create<AppStoreState>((set, get) => {
           transactionFilters: createDefaultTransactionFilters(),
           homeSignInReminderDismissed: false,
           transactionsSignInReminderDismissed: false,
+          lastUsedAccountByTypeCurrency: {},
         });
       } finally {
         set({ authBusy: false });

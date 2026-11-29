@@ -20,6 +20,8 @@ export default function AddTransactionScreen() {
   const params = useLocalSearchParams<{ type?: string; date?: string }>();
 
   const settings = useAppStore((s) => s.settings);
+  const accounts = useAppStore((s) => s.accounts);
+  const lastUsedAccountByTypeCurrency = useAppStore((s) => s.lastUsedAccountByTypeCurrency);
   const categories = useAppStore((s) => s.categories);
   const tags = useAppStore((s) => s.tags);
   const paymentMethods = useAppStore((s) => s.paymentMethods);
@@ -51,7 +53,10 @@ export default function AddTransactionScreen() {
   };
 
   const handleSubmit = async (values: TransactionFormValues) => {
-    await createTransaction(values);
+    await createTransaction({
+      ...values,
+      requireExplicitAccount: true,
+    });
     clearTransactionDraft();
     if (router.canGoBack()) {
       router.back();
@@ -71,6 +76,8 @@ export default function AddTransactionScreen() {
       <TransactionForm
         defaultCurrencyCode={settings.currencyCode}
         dateFormat={settings.dateFormat}
+        accounts={accounts}
+        lastUsedAccountByTypeCurrency={lastUsedAccountByTypeCurrency}
         categories={categories}
         tags={tags}
         paymentMethods={paymentMethods}

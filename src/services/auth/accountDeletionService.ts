@@ -8,6 +8,7 @@ const USER_MEDIA_FOLDERS = ['profile', 'categories', 'payment_methods'] as const
 const USER_OWNED_TABLES_DELETE_ORDER = [
   'transaction_tags',
   'budgets',
+  'transfers',
   'transactions',
   'accounts',
   'tags',
@@ -28,7 +29,7 @@ function isMissingRpcFunctionError(message: string): boolean {
 }
 
 function isMissingOptionalAccountsTableError(table: string, message: string): boolean {
-  if (table !== 'accounts') return false;
+  if (table !== 'accounts' && table !== 'transfers') return false;
   const lower = message.toLowerCase();
   return (
     lower.includes('does not exist') ||

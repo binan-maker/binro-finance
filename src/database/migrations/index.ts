@@ -11,6 +11,8 @@ import { v4BudgetsImagesMigration } from './004_v4_budgets_images';
 import { v5PmImagesSyncProfileMigration } from './005_v5_pm_images_sync_profile';
 import { v6AccountsMigration } from './006_v6_accounts';
 import { v6_1AccountGuardsMigration } from './007_v6_1_account_guards';
+import { v8Stage2TxAccountGuardsMigration } from './008_v8_stage2_tx_account_guards';
+import { v9Stage3TransfersMigration } from './009_v9_stage3_transfers';
 import type { DatabaseMigration } from './types';
 
 export const MIGRATIONS: readonly DatabaseMigration[] = [
@@ -21,6 +23,8 @@ export const MIGRATIONS: readonly DatabaseMigration[] = [
   v5PmImagesSyncProfileMigration,
   v6AccountsMigration,
   v6_1AccountGuardsMigration,
+  v8Stage2TxAccountGuardsMigration,
+  v9Stage3TransfersMigration,
 ];
 
 interface UserVersionRow {

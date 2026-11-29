@@ -10,7 +10,7 @@ import type {
   TransactionTagRow,
   UpdateTransactionInput,
 } from '@/types/database';
-import type { Transaction } from '@/types/models';
+import type { Transaction, TransactionType } from '@/types/models';
 import { generateUUID } from '@/utils/uuid';
 
 import { mapTransactionRow } from './mappers';
@@ -30,29 +30,68 @@ export class SQLiteTransactionRepository implements ITransactionRepository {
     db: SqlDatabaseAdapter,
     params: {
       currencyCode: string;
+      transactionType: TransactionType;
       requestedAccountId?: string | null;
       existingAccountId?: string | null;
+      isUpdate?: boolean;
+      requireExplicitAccount?: boolean;
+      ownerUserId?: string | null;
       fallbackCurrency: string;
       now: string;
     },
   ): Promise<string> {
-    if (params.requestedAccountId) {
-      const acc = await db.getFirstAsync<Pick<AccountRow, 'id' | 'currency_code' | 'is_archived'>>(
-        'SELECT id, currency_code, is_archived FROM accounts WHERE id = ? AND deleted_at IS NULL LIMIT 1',
-        params.requestedAccountId,
+    if (params.ownerUserId) {
+      const syncStateRow = await db.getFirstAsync<{ linked_user_id: string | null }>(
+        'SELECT linked_user_id FROM sync_state WHERE id = 1 LIMIT 1',
       );
-      if (!acc) {
-        throw new Error('Selected account was not found.');
+      if (
+        syncStateRow?.linked_user_id &&
+        syncStateRow.linked_user_id !== params.ownerUserId
+      ) {
+        throw new Error('Selected account belongs to another user.');
       }
-      if (acc.is_archived === 1 && params.requestedAccountId !== params.existingAccountId) {
+    }
+
+    const explicitMissing =
+      params.requestedAccountId === null ||
+      (typeof params.requestedAccountId === 'string' &&
+        params.requestedAccountId.trim().length === 0) ||
+      (Boolean(params.requireExplicitAccount) && params.requestedAccountId === undefined);
+
+    if (explicitMissing) {
+      throw new Error('Please select an eligible account for this transaction.');
+    }
+
+    if (typeof params.requestedAccountId === 'string') {
+      const trimmedAccountId = params.requestedAccountId.trim();
+      const acc = await db.getFirstAsync<
+        Pick<AccountRow, 'id' | 'type' | 'currency_code' | 'is_archived' | 'deleted_at'>
+      >(
+        'SELECT id, type, currency_code, is_archived, deleted_at FROM accounts WHERE id = ? LIMIT 1',
+        trimmedAccountId,
+      );
+      if (!acc || acc.deleted_at !== null) {
+        throw new Error('Selected account was not found or has been deleted.');
+      }
+      const preservingExistingArchivedAccount =
+        Boolean(params.isUpdate) &&
+        Boolean(params.existingAccountId) &&
+        acc.id === params.existingAccountId;
+
+      if (acc.is_archived === 1 && !preservingExistingArchivedAccount) {
         throw new Error('Cannot assign a transaction to an archived account.');
       }
       if (acc.currency_code.trim().toUpperCase() !== params.currencyCode) {
         throw new Error('Transaction currency must match the selected account currency.');
       }
+      if (params.transactionType === 'income' && acc.type === 'credit_card') {
+        throw new Error('Credit card accounts cannot be used for income transactions.');
+      }
       return acc.id;
     }
 
+    // Legacy V1 DTO compatibility when accountId is omitted (undefined):
+    // always resolve to an eligible non-credit, non-archived, non-deleted account in the same currency.
     const defaultAcc = await db.getFirstAsync<Pick<AccountRow, 'id'>>(
       `SELECT id FROM accounts
        WHERE UPPER(currency_code) = UPPER(?)
@@ -328,7 +367,11 @@ export class SQLiteTransactionRepository implements ITransactionRepository {
     await db.withTransactionAsync(async () => {
       const resolvedAccountId = await this.resolveTransactionAccountId(db, {
         currencyCode: normalizedCurrency,
-        requestedAccountId: input.accountId ?? null,
+        transactionType: input.type,
+        requestedAccountId: input.accountId,
+        isUpdate: false,
+        requireExplicitAccount: input.requireExplicitAccount,
+        ownerUserId: input.ownerUserId,
         fallbackCurrency,
         now,
       });
@@ -401,35 +444,39 @@ export class SQLiteTransactionRepository implements ITransactionRepository {
     const fallbackCurrency = await this.getFallbackCurrency(db);
 
     await db.withTransactionAsync(async () => {
+      const nextType = input.type ?? existing.type;
       let nextAccountId: string | null = existing.accountId ?? null;
 
       if (input.accountId !== undefined) {
         nextAccountId = await this.resolveTransactionAccountId(db, {
           currencyCode: nextCurrency,
+          transactionType: nextType,
           requestedAccountId: input.accountId,
           existingAccountId: existing.accountId ?? null,
+          isUpdate: true,
+          ownerUserId: input.ownerUserId,
           fallbackCurrency,
           now,
         });
       } else if (nextAccountId) {
-        const existingAcc = await db.getFirstAsync<Pick<AccountRow, 'id' | 'currency_code'>>(
-          'SELECT id, currency_code FROM accounts WHERE id = ? AND deleted_at IS NULL LIMIT 1',
-          nextAccountId,
-        );
-        if (!existingAcc || existingAcc.currency_code.trim().toUpperCase() !== nextCurrency) {
-          nextAccountId = await this.resolveTransactionAccountId(db, {
-            currencyCode: nextCurrency,
-            requestedAccountId: null,
-            existingAccountId: existing.accountId ?? null,
-            fallbackCurrency,
-            now,
-          });
-        }
+        nextAccountId = await this.resolveTransactionAccountId(db, {
+          currencyCode: nextCurrency,
+          transactionType: nextType,
+          requestedAccountId: nextAccountId,
+          existingAccountId: existing.accountId ?? null,
+          isUpdate: true,
+          ownerUserId: input.ownerUserId,
+          fallbackCurrency,
+          now,
+        });
       } else {
         nextAccountId = await this.resolveTransactionAccountId(db, {
           currencyCode: nextCurrency,
-          requestedAccountId: null,
+          transactionType: nextType,
+          requestedAccountId: undefined,
           existingAccountId: null,
+          isUpdate: true,
+          ownerUserId: input.ownerUserId,
           fallbackCurrency,
           now,
         });
@@ -450,7 +497,7 @@ export class SQLiteTransactionRepository implements ITransactionRepository {
              note = ?,
              updated_at = ?
          WHERE id = ? AND deleted_at IS NULL`,
-        input.type ?? existing.type,
+        nextType,
         nextTitle,
         nextAmount,
         nextCurrency,

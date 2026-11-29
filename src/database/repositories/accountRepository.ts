@@ -472,13 +472,18 @@ export class SQLiteAccountRepository implements IAccountRepository {
       (existing.type === 'credit_card' || nextType === 'credit_card')
     ) {
       const db = await this.getDb();
-      const refRow = await db.getFirstAsync<{ cnt: number }>(
+      const txRef = await db.getFirstAsync<{ cnt: number }>(
         'SELECT COUNT(*) AS cnt FROM transactions WHERE account_id = ?',
         id,
       );
-      if ((refRow?.cnt ?? 0) > 0) {
+      const transferRef = await db.getFirstAsync<{ cnt: number }>(
+        'SELECT COUNT(*) AS cnt FROM transfers WHERE from_account_id = ? OR to_account_id = ?',
+        id,
+        id,
+      );
+      if ((txRef?.cnt ?? 0) > 0 || (transferRef?.cnt ?? 0) > 0) {
         throw new Error(
-          'Cannot switch between credit card and asset account types once transactions exist.',
+          'Cannot switch between credit card and asset account types once transactions or transfers exist.',
         );
       }
     }
@@ -780,9 +785,14 @@ export class SQLiteAccountRepository implements IAccountRepository {
       'SELECT COUNT(*) AS cnt FROM transactions WHERE account_id = ?',
       id,
     );
-    if ((txRef?.cnt ?? 0) > 0) {
+    const transferRef = await db.getFirstAsync<{ cnt: number }>(
+      'SELECT COUNT(*) AS cnt FROM transfers WHERE from_account_id = ? OR to_account_id = ?',
+      id,
+      id,
+    );
+    if ((txRef?.cnt ?? 0) > 0 || (transferRef?.cnt ?? 0) > 0) {
       throw new Error(
-        'Accounts with transactions cannot be deleted. Archive this account instead.',
+        'Accounts with transactions or transfers cannot be deleted. Archive this account instead.',
       );
     }
 
