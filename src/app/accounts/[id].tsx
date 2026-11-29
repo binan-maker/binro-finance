@@ -685,6 +685,27 @@ export default function AccountDetailScreen() {
                 )}
               </Text>
             </View>
+            {reservationSummary.isOverReserved ? (
+              <View
+                style={[
+                  styles.integrityBanner,
+                  {
+                    backgroundColor: theme.warningSoft,
+                    borderColor: theme.warning,
+                  },
+                ]}>
+                <Ionicons name="warning-outline" size={16} color={theme.warning} />
+                <Text style={[styles.integrityBannerText, { color: theme.warning }]}>
+                  Over-reserved by{' '}
+                  {formatMoney(
+                    reservationSummary.overReservedMinor,
+                    account.currencyCode,
+                    { catalog: currencies },
+                  )}
+                  . Pot reservations exceed this account&apos;s balance; release pot funds or add funds to rebalance.
+                </Text>
+              </View>
+            ) : null}
           </>
         ) : null}
         <View style={[styles.divider, { backgroundColor: theme.border }]} />
@@ -1248,6 +1269,21 @@ const styles = StyleSheet.create({
   divider: {
     height: 1,
     width: '100%',
+  },
+  integrityBanner: {
+    flexDirection: 'row',
+    alignItems: 'flex-start',
+    gap: Spacing.two,
+    marginTop: Spacing.two,
+    padding: Spacing.two + 2,
+    borderRadius: Radius.md,
+    borderWidth: 1,
+  },
+  integrityBannerText: {
+    flex: 1,
+    fontSize: 12,
+    fontWeight: '600',
+    lineHeight: 17,
   },
   sectionHeaderRow: {
     flexDirection: 'row',

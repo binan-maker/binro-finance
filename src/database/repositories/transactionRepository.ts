@@ -17,6 +17,7 @@ import type { Transaction, TransactionType } from '@/types/models';
 import { generateUUID } from '@/utils/uuid';
 
 import { mapSavingsPotOperationRow, mapTransactionRow } from './mappers';
+import { hasColumn } from './schemaHelpers';
 import { enqueueOutboxChangeIfLinked } from './syncRepository';
 import { runInSerializedTransaction } from './writeLock';
 
@@ -139,6 +140,10 @@ export class SQLiteTransactionRepository implements ITransactionRepository {
     return createdId;
   }
 
+  private async hasPotSpendSchema(db: SqlDatabaseAdapter): Promise<boolean> {
+    return hasColumn(db, 'savings_pot_operations', 'transaction_id');
+  }
+
   private async attachTags(
     db: SqlDatabaseAdapter,
     rows: TransactionRow[],
@@ -148,6 +153,7 @@ export class SQLiteTransactionRepository implements ITransactionRepository {
 
     const placeholders = rows.map(() => '?').join(', ');
     const txIds = rows.map((r) => r.id);
+    const potSpendSupported = await this.hasPotSpendSchema(db);
 
     const [tagRows, potSpendRows] = await Promise.all([
       db.getAllAsync<TransactionTagRow>(
@@ -159,15 +165,17 @@ export class SQLiteTransactionRepository implements ITransactionRepository {
            AND tg.deleted_at IS NULL`,
         ...txIds,
       ),
-      db.getAllAsync<{ transaction_id: string; source_pot_id: string }>(
-        `SELECT op.transaction_id, op.source_pot_id
-         FROM savings_pot_operations op
-         WHERE op.transaction_id IN (${placeholders})
-           AND op.operation_type = 'expense_spend'
-           AND op.deleted_at IS NULL
-           AND op.source_pot_id IS NOT NULL`,
-        ...txIds,
-      ),
+      potSpendSupported
+        ? db.getAllAsync<{ transaction_id: string; source_pot_id: string }>(
+            `SELECT op.transaction_id, op.source_pot_id
+             FROM savings_pot_operations op
+             WHERE op.transaction_id IN (${placeholders})
+               AND op.operation_type = 'expense_spend'
+               AND op.deleted_at IS NULL
+               AND op.source_pot_id IS NOT NULL`,
+            ...txIds,
+          )
+        : Promise.resolve([]),
     ]);
 
     const tagsByTx = new Map<string, string[]>();
@@ -316,11 +324,12 @@ export class SQLiteTransactionRepository implements ITransactionRepository {
       params.accountId,
       opRows.map(mapSavingsPotOperationRow),
       params.existingOp?.id ?? null,
+      params.currencyCode,
     );
 
     if (availableOnAccount <= 0) {
       throw new Error(
-        'Selected savings pot holds no reserved funds in the chosen backing account.',
+        'Selected savings pot has no reserved balance in the chosen backing account.',
       );
     }
     if (params.amountMinor > availableOnAccount) {
@@ -497,6 +506,9 @@ export class SQLiteTransactionRepository implements ITransactionRepository {
       });
 
       if (requestedPotId) {
+        if (!(await this.hasPotSpendSchema(db))) {
+          throw new Error('Savings pot expense spending requires database schema V11.');
+        }
         await this.assertPotCanFundExpense(db, {
           potId: requestedPotId,
           accountId: resolvedAccountId,
@@ -649,14 +661,17 @@ export class SQLiteTransactionRepository implements ITransactionRepository {
         nextAccountId,
       );
 
-      const existingOp = await db.getFirstAsync<SavingsPotOperationRow>(
-        `SELECT * FROM savings_pot_operations
-         WHERE transaction_id = ?
-           AND operation_type = 'expense_spend'
-           AND deleted_at IS NULL
-         LIMIT 1`,
-        id,
-      );
+      const potSpendSupported = await this.hasPotSpendSchema(db);
+      const existingOp = potSpendSupported
+        ? await db.getFirstAsync<SavingsPotOperationRow>(
+            `SELECT * FROM savings_pot_operations
+             WHERE transaction_id = ?
+               AND operation_type = 'expense_spend'
+               AND deleted_at IS NULL
+             LIMIT 1`,
+            id,
+          )
+        : null;
 
       let nextPotId: string | null = null;
       if (input.savingsPotId === undefined) {
@@ -668,6 +683,9 @@ export class SQLiteTransactionRepository implements ITransactionRepository {
           }
         }
       } else if (input.savingsPotId !== null && input.savingsPotId.trim().length > 0) {
+        if (!potSpendSupported) {
+          throw new Error('Savings pot expense spending requires database schema V11.');
+        }
         nextPotId = input.savingsPotId.trim();
       } else {
         nextPotId = null;
@@ -821,27 +839,30 @@ export class SQLiteTransactionRepository implements ITransactionRepository {
         return;
       }
 
-      const activePotOps = await db.getAllAsync<Pick<SavingsPotOperationRow, 'id'>>(
-        `SELECT id FROM savings_pot_operations
-         WHERE transaction_id = ? AND deleted_at IS NULL`,
-        id,
-      );
-      if (activePotOps.length > 0) {
-        await db.runAsync(
-          `UPDATE savings_pot_operations
-           SET deleted_at = ?, updated_at = ?
+      const potSpendSupported = await this.hasPotSpendSchema(db);
+      if (potSpendSupported) {
+        const activePotOps = await db.getAllAsync<Pick<SavingsPotOperationRow, 'id'>>(
+          `SELECT id FROM savings_pot_operations
            WHERE transaction_id = ? AND deleted_at IS NULL`,
-          now,
-          now,
           id,
         );
-        for (const op of activePotOps) {
-          await enqueueOutboxChangeIfLinked(db, {
-            entityType: 'savings_pot_operation',
-            entityId: op.id,
-            operation: 'delete',
-            localUpdatedAt: now,
-          });
+        if (activePotOps.length > 0) {
+          await db.runAsync(
+            `UPDATE savings_pot_operations
+             SET deleted_at = ?, updated_at = ?
+             WHERE transaction_id = ? AND deleted_at IS NULL`,
+            now,
+            now,
+            id,
+          );
+          for (const op of activePotOps) {
+            await enqueueOutboxChangeIfLinked(db, {
+              entityType: 'savings_pot_operation',
+              entityId: op.id,
+              operation: 'delete',
+              localUpdatedAt: now,
+            });
+          }
         }
       }
 

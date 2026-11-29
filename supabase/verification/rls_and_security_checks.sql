@@ -97,7 +97,10 @@ SELECT
   pg_get_constraintdef(oid) AS definition
 FROM pg_constraint
 WHERE conrelid IN ('public.savings_pots'::regclass, 'public.savings_pot_operations'::regclass)
-  AND contype IN ('p', 'f', 'c')
+  AND (
+    contype IN ('p', 'f', 'c')
+    OR conname = 'fk_pot_ops_tx_same_user'
+  )
 ORDER BY conrelid::regclass::text, conname;
 
 SELECT
@@ -110,15 +113,19 @@ WHERE tgrelid IN (
   'public.savings_pot_operations'::regclass,
   'public.transactions'::regclass
 )
-  AND NOT tgisinternal
+  AND (NOT tgisinternal OR tgname = 'trg_transactions_pot_spend_guard')
 ORDER BY tgrelid::regclass::text, tgname;
 
--- 10. Confirm Stage 5 partial unique active transaction index on `savings_pot_operations`
+-- 10. Confirm Stage 5 partial unique active transaction index and transaction pot-spend guard trigger
 SELECT
   indexname,
   indexdef
 FROM pg_indexes
 WHERE schemaname = 'public'
   AND tablename = 'savings_pot_operations'
-  AND indexname LIKE 'idx_savings_pot_ops_user_%'
+  AND indexname IN (
+    'idx_savings_pot_ops_user_unique_active_tx',
+    'idx_savings_pot_ops_user_tx',
+    'idx_savings_pot_ops_user_source_pot_account'
+  )
 ORDER BY indexname;

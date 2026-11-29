@@ -114,7 +114,12 @@ export default function CreditCardRepaymentScreen() {
   const sourceReservedMinor = useMemo(
     () =>
       payFromAccount
-        ? calculateAccountReservedInPotsMinor(payFromAccount.id, savingsPotOperations)
+        ? calculateAccountReservedInPotsMinor(
+            payFromAccount.id,
+            savingsPotOperations,
+            null,
+            payFromAccount.currencyCode,
+          )
         : 0,
     [payFromAccount, savingsPotOperations],
   );
@@ -552,6 +557,8 @@ export default function CreditCardRepaymentScreen() {
               const reserved = calculateAccountReservedInPotsMinor(
                 acc.id,
                 savingsPotOperations,
+                null,
+                acc.currencyCode,
               );
               const bal = calculateAccountUnreservedBalanceMinor(
                 acc,

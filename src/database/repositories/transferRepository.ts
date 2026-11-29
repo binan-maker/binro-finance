@@ -26,6 +26,7 @@ import {
   mapTransferRow,
 } from './mappers';
 import { enqueueOutboxChangeIfLinked } from './syncRepository';
+import { runInSerializedTransaction } from './writeLock';
 
 export class SQLiteTransferRepository implements ITransferRepository {
   constructor(private readonly getDb: () => Promise<SqlDatabaseAdapter>) {}
@@ -157,7 +158,7 @@ export class SQLiteTransferRepository implements ITransferRepository {
     const now = new Date().toISOString();
     const note = input.note?.trim() ? input.note.trim() : null;
 
-    await db.withTransactionAsync(async () => {
+    await runInSerializedTransaction(db, async () => {
       await this.assertWorkspaceOwnership(db, input.ownerUserId);
 
       const fromRow = await db.getFirstAsync<AccountRow>(
@@ -213,6 +214,8 @@ export class SQLiteTransferRepository implements ITransferRepository {
       const reservedInPots = calculateAccountReservedInPotsMinor(
         fromRow.id,
         fromActivity.potOperations,
+        null,
+        fromActivity.account.currencyCode,
       );
       const unreservedBalance = availableBalance - reservedInPots;
       if (input.amountMinor > unreservedBalance) {
@@ -275,7 +278,7 @@ export class SQLiteTransferRepository implements ITransferRepository {
     const db = await this.getDb();
     const now = new Date().toISOString();
 
-    await db.withTransactionAsync(async () => {
+    await runInSerializedTransaction(db, async () => {
       const existing = await db.getFirstAsync<TransferRow>(
         'SELECT * FROM transfers WHERE id = ? AND deleted_at IS NULL LIMIT 1',
         id,
@@ -367,6 +370,8 @@ export class SQLiteTransferRepository implements ITransferRepository {
       const reservedInPots = calculateAccountReservedInPotsMinor(
         fromRow.id,
         fromActivity.potOperations,
+        null,
+        fromActivity.account.currencyCode,
       );
       const unreservedBalance = availableBalance - reservedInPots;
       if (nextAmountMinor > unreservedBalance) {
@@ -431,7 +436,7 @@ export class SQLiteTransferRepository implements ITransferRepository {
     const db = await this.getDb();
     const now = new Date().toISOString();
 
-    await db.withTransactionAsync(async () => {
+    await runInSerializedTransaction(db, async () => {
       const existing = await db.getFirstAsync<Pick<TransferRow, 'id' | 'deleted_at'>>(
         'SELECT id, deleted_at FROM transfers WHERE id = ? LIMIT 1',
         id,

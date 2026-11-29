@@ -308,6 +308,15 @@ export default function TransactionDetailsScreen() {
                 {linkedPot.isArchived ? ' (Archived)' : ''}
               </Text>
             </Pressable>
+            <View style={[styles.divider, { backgroundColor: theme.border }]} />
+            <DetailRow
+              label="Pot Amount Consumed"
+              value={formatMoney(
+                linkedSpendOp?.amountMinor ?? loadedTx.amountMinor,
+                loadedTx.currencyCode,
+                { catalog: currencies },
+              )}
+            />
           </>
         ) : null}
         <View style={[styles.divider, { backgroundColor: theme.border }]} />

@@ -568,9 +568,10 @@ async function pushOutboxForUser(userId: string): Promise<number> {
             if (error) {
               // If remote trigger trg_transactions_pot_spend_guard blocked the transaction
               // transition/deletion because the pending pot_op tombstone hasn't been pushed yet,
-              // push matching tombstoned savings_pot_operations first, then retry transactions upsert.
+              // push matching tombstoned savings_pot_operations (both in this batch and queued in later batches)
+              // first, then retry transactions upsert.
               const txIdsInBatch = new Set(rows.map((r) => r.id));
-              const tombstoneOps = batch
+              const inBatchOps = batch
                 .filter((item) => item.entity_type === 'savings_pot_operation')
                 .map((item) => snapshot.savingsPotOperationsById.get(item.entity_id))
                 .filter(
@@ -581,23 +582,34 @@ async function pushOutboxForUser(userId: string): Promise<number> {
                         op.transactionId &&
                         txIdsInBatch.has(op.transactionId),
                     ),
-                )
-                .map((op) => ({
-                  user_id: userId,
-                  id: op.id,
-                  operation_type: op.operationType,
-                  source_pot_id: op.sourcePotId,
-                  destination_pot_id: op.destinationPotId,
-                  source_account_id: op.sourceAccountId,
-                  transaction_id: op.transactionId ?? null,
-                  amount_minor: op.amountMinor,
-                  currency_code: op.currencyCode,
-                  operation_date: op.operationDate,
-                  note: op.note,
-                  deleted_at: op.deletedAt,
-                  created_at: op.createdAt,
-                  updated_at: op.updatedAt,
-                }));
+                );
+              const crossBatchOps =
+                repositories.sync.getPendingTombstonedPotSpendOpsForTransactions
+                  ? await repositories.sync.getPendingTombstonedPotSpendOpsForTransactions(
+                      userId,
+                      Array.from(txIdsInBatch),
+                    )
+                  : [];
+              const mergedById = new Map<string, (typeof inBatchOps)[number]>();
+              for (const op of [...inBatchOps, ...crossBatchOps]) {
+                mergedById.set(op.id, op);
+              }
+              const tombstoneOps = Array.from(mergedById.values()).map((op) => ({
+                user_id: userId,
+                id: op.id,
+                operation_type: op.operationType,
+                source_pot_id: op.sourcePotId,
+                destination_pot_id: op.destinationPotId,
+                source_account_id: op.sourceAccountId,
+                transaction_id: op.transactionId ?? null,
+                amount_minor: op.amountMinor,
+                currency_code: op.currencyCode,
+                operation_date: op.operationDate,
+                note: op.note,
+                deleted_at: op.deletedAt,
+                created_at: op.createdAt,
+                updated_at: op.updatedAt,
+              }));
               if (tombstoneOps.length === 0) {
                 throw new Error(error.message);
               }

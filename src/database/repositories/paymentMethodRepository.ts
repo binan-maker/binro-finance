@@ -15,6 +15,7 @@ import {
   markLocalMediaPendingDelete,
   trackLocalMediaPendingUpload,
 } from './syncRepository';
+import { runInSerializedTransaction } from './writeLock';
 
 export class SQLitePaymentMethodRepository implements IPaymentMethodRepository {
   constructor(private readonly getDb: () => Promise<SqlDatabaseAdapter>) {}
@@ -66,7 +67,7 @@ export class SQLitePaymentMethodRepository implements IPaymentMethodRepository {
     const now = new Date().toISOString();
     const nextImageUri = input.imageUri?.trim() || null;
 
-    await db.withTransactionAsync(async () => {
+    await runInSerializedTransaction(db, async () => {
       await db.runAsync(
         `INSERT INTO payment_methods (
           id, name, icon, image_uri, is_builtin, is_archived, deleted_at, created_at, updated_at
@@ -132,7 +133,7 @@ export class SQLitePaymentMethodRepository implements IPaymentMethodRepository {
         : existing.imageUri;
 
     const now = new Date().toISOString();
-    await db.withTransactionAsync(async () => {
+    await runInSerializedTransaction(db, async () => {
       await db.runAsync(
         `UPDATE payment_methods
          SET name = ?, icon = ?, image_uri = ?, is_archived = ?, updated_at = ?
@@ -182,7 +183,7 @@ export class SQLitePaymentMethodRepository implements IPaymentMethodRepository {
     }
     const db = await this.getDb();
     const now = new Date().toISOString();
-    await db.withTransactionAsync(async () => {
+    await runInSerializedTransaction(db, async () => {
       await db.runAsync(
         'UPDATE payment_methods SET deleted_at = ?, updated_at = ? WHERE id = ?',
         now,

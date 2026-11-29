@@ -11,6 +11,7 @@ import { generateUUID } from '@/utils/uuid';
 
 import { mapTagRow } from './mappers';
 import { enqueueOutboxChangeIfLinked } from './syncRepository';
+import { runInSerializedTransaction } from './writeLock';
 
 export class SQLiteTagRepository implements ITagRepository {
   constructor(private readonly getDb: () => Promise<SqlDatabaseAdapter>) {}
@@ -60,7 +61,7 @@ export class SQLiteTagRepository implements ITagRepository {
     const id = input.id ?? generateUUID();
     const now = new Date().toISOString();
 
-    await db.withTransactionAsync(async () => {
+    await runInSerializedTransaction(db, async () => {
       await db.runAsync(
         `INSERT INTO tags (id, name, color, is_archived, deleted_at, created_at, updated_at)
          VALUES (?, ?, ?, 0, NULL, ?, ?)`,
@@ -112,7 +113,7 @@ export class SQLiteTagRepository implements ITagRepository {
     const nextArchived =
       input.isArchived !== undefined ? input.isArchived : existing.isArchived;
 
-    await db.withTransactionAsync(async () => {
+    await runInSerializedTransaction(db, async () => {
       await db.runAsync(
         'UPDATE tags SET name = ?, color = ?, is_archived = ?, updated_at = ? WHERE id = ? AND deleted_at IS NULL',
         nextName,
@@ -139,7 +140,7 @@ export class SQLiteTagRepository implements ITagRepository {
   async delete(id: string): Promise<void> {
     const db = await this.getDb();
     const now = new Date().toISOString();
-    await db.withTransactionAsync(async () => {
+    await runInSerializedTransaction(db, async () => {
       const affectedLinks = await db.getAllAsync<Pick<TransactionTagRow, 'transaction_id'>>(
         'SELECT transaction_id FROM transaction_tags WHERE tag_id = ? AND deleted_at IS NULL',
         id,

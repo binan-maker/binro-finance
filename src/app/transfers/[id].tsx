@@ -139,7 +139,12 @@ export default function TransferDetailsScreen() {
   const editFromReservedMinor = useMemo(
     () =>
       editFromAccount
-        ? calculateAccountReservedInPotsMinor(editFromAccount.id, savingsPotOperations)
+        ? calculateAccountReservedInPotsMinor(
+            editFromAccount.id,
+            savingsPotOperations,
+            null,
+            editFromAccount.currencyCode,
+          )
         : 0,
     [editFromAccount, savingsPotOperations],
   );
@@ -512,6 +517,8 @@ export default function TransferDetailsScreen() {
                 const reserved = calculateAccountReservedInPotsMinor(
                   acc.id,
                   savingsPotOperations,
+                  null,
+                  acc.currencyCode,
                 );
                 const bal = calculateAccountUnreservedBalanceMinor(
                   acc,

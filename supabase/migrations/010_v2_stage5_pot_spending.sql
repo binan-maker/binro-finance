@@ -205,28 +205,30 @@ BEGIN
       AND op.operation_type = 'expense_spend'
       AND op.deleted_at IS NULL
   ) THEN
-    IF NEW.deleted_at IS NULL THEN
-      IF NEW.type <> 'expense' THEN
-        RAISE EXCEPTION 'Transactions linked to an active savings pot spend must remain expenses';
-      END IF;
+    IF NEW.deleted_at IS NOT NULL THEN
+      RAISE EXCEPTION 'Cannot soft-delete transaction while active pot spend operation exists';
+    END IF;
 
-      IF UPPER(TRIM(NEW.currency_code)) <> UPPER(TRIM(OLD.currency_code)) THEN
-        RAISE EXCEPTION 'Cannot change currency of a pot-funded expense directly';
-      END IF;
+    IF NEW.type <> 'expense' THEN
+      RAISE EXCEPTION 'Transactions linked to an active savings pot spend must remain expenses';
+    END IF;
 
-      IF NEW.account_id IS NULL THEN
-        RAISE EXCEPTION 'Pot-funded expense requires a non-credit-card account';
-      END IF;
+    IF UPPER(TRIM(NEW.currency_code)) <> UPPER(TRIM(OLD.currency_code)) THEN
+      RAISE EXCEPTION 'Cannot change currency of a pot-funded expense directly';
+    END IF;
 
-      SELECT type, deleted_at
-      INTO v_acc
-      FROM public.accounts
-      WHERE user_id = NEW.user_id AND id = NEW.account_id
-      LIMIT 1;
+    IF NEW.account_id IS NULL THEN
+      RAISE EXCEPTION 'Pot-funded expense requires a non-credit-card account';
+    END IF;
 
-      IF NOT FOUND OR v_acc.deleted_at IS NOT NULL OR v_acc.type = 'credit_card' THEN
-        RAISE EXCEPTION 'Pot-funded expense cannot use a credit card or deleted account';
-      END IF;
+    SELECT type, deleted_at
+    INTO v_acc
+    FROM public.accounts
+    WHERE user_id = NEW.user_id AND id = NEW.account_id
+    LIMIT 1;
+
+    IF NOT FOUND OR v_acc.deleted_at IS NOT NULL OR v_acc.type = 'credit_card' THEN
+      RAISE EXCEPTION 'Pot-funded expense cannot use a credit card or deleted account';
     END IF;
   END IF;
 

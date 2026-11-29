@@ -398,6 +398,7 @@ export function getEligiblePotsForExpense(params: {
       account.id,
       potOperations,
       excludeOperationId,
+      targetCurrency,
     );
     if (availableOnAccountMinor <= 0) {
       continue;

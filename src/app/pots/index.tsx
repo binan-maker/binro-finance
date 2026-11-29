@@ -187,7 +187,15 @@ export default function SavingsPotsScreen() {
                 Unreserved
               </Text>
               <Text
-                style={[styles.metricValue, { color: theme.text }]}
+                style={[
+                  styles.metricValue,
+                  {
+                    color:
+                      activeCurrencySummary.totalUnreservedAssetsMinor < 0
+                        ? theme.danger
+                        : theme.text,
+                  },
+                ]}
                 numberOfLines={1}
                 adjustsFontSizeToFit>
                 {formatMoney(
@@ -214,6 +222,32 @@ export default function SavingsPotsScreen() {
               </Text>
             </View>
           </View>
+
+          {activeCurrencySummary.isOverReserved ? (
+            <View
+              style={[
+                styles.integrityBanner,
+                {
+                  backgroundColor: theme.warningSoft,
+                  borderColor: theme.warning,
+                },
+              ]}>
+              <Ionicons name="warning-outline" size={16} color={theme.warning} />
+              <Text style={[styles.integrityBannerText, { color: theme.warning }]}>
+                {activeCurrencySummary.overReservedAccountCount}{' '}
+                {activeCurrencySummary.overReservedAccountCount === 1
+                  ? 'account is'
+                  : 'accounts are'}{' '}
+                over-reserved by{' '}
+                {formatMoney(
+                  activeCurrencySummary.totalOverReservedMinor,
+                  activeCurrencyCode,
+                  { catalog: currencies },
+                )}
+                . Release funds from a pot or top up the backing account.
+              </Text>
+            </View>
+          ) : null}
 
           <Text style={[styles.helperCaption, { color: theme.textMuted }]}>
             Pots earmark funds inside Cash, Bank, and Wallet accounts without changing Net Worth or account balances.
@@ -470,6 +504,20 @@ const styles = StyleSheet.create({
   },
   helperCaption: {
     fontSize: 12,
+    lineHeight: 17,
+  },
+  integrityBanner: {
+    flexDirection: 'row',
+    alignItems: 'flex-start',
+    gap: Spacing.two,
+    padding: Spacing.two + 2,
+    borderRadius: Radius.md,
+    borderWidth: 1,
+  },
+  integrityBannerText: {
+    flex: 1,
+    fontSize: 12,
+    fontWeight: '600',
     lineHeight: 17,
   },
   quickActionRow: {

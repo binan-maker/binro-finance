@@ -698,4 +698,8 @@ export interface ISyncRepository {
   getEntitlementCache(): Promise<UserEntitlement>;
   saveEntitlementCache(entitlement: UserEntitlement): Promise<void>;
   hasUserFinancialData(): Promise<boolean>;
+  getPendingTombstonedPotSpendOpsForTransactions?(
+    userId: string,
+    transactionIds: readonly string[],
+  ): Promise<(SavingsPotOperation & { deletedAt: string | null })[]>;
 }

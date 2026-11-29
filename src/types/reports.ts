@@ -260,6 +260,8 @@ export interface AccountReservationSummary {
   actualBalanceMinor: number;
   reservedInPotsMinor: number;
   unreservedAvailableMinor: number;
+  isOverReserved: boolean;
+  overReservedMinor: number;
   potBreakdown: AccountPotReservationItem[];
 }
 
@@ -269,6 +271,9 @@ export interface CurrencyPotsSummary {
   totalReservedMinor: number;
   totalAssetsMinor: number;
   totalUnreservedAssetsMinor: number;
+  isOverReserved: boolean;
+  overReservedAccountCount: number;
+  totalOverReservedMinor: number;
   activePotCount: number;
   archivedPotCount: number;
 }

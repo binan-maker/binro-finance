@@ -476,7 +476,12 @@ export default function AccountsScreen() {
             const isCard = acc.type === 'credit_card';
             const reservedInPotsMinor = isCard
               ? 0
-              : calculateAccountReservedInPotsMinor(acc.id, savingsPotOperations);
+              : calculateAccountReservedInPotsMinor(
+                  acc.id,
+                  savingsPotOperations,
+                  null,
+                  acc.currencyCode,
+                );
             const unreservedMinor = summary.assetBalanceMinor - reservedInPotsMinor;
             const amountValue = isCard
               ? summary.creditSurplusMinor > 0

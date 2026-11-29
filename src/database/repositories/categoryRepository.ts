@@ -15,6 +15,7 @@ import {
   markLocalMediaPendingDelete,
   trackLocalMediaPendingUpload,
 } from './syncRepository';
+import { runInSerializedTransaction } from './writeLock';
 
 export class SQLiteCategoryRepository implements ICategoryRepository {
   constructor(private readonly getDb: () => Promise<SqlDatabaseAdapter>) {}
@@ -106,7 +107,7 @@ export class SQLiteCategoryRepository implements ICategoryRepository {
     const now = new Date().toISOString();
     const nextImageUri = input.imageUri?.trim() || null;
 
-    await db.withTransactionAsync(async () => {
+    await runInSerializedTransaction(db, async () => {
       await db.runAsync(
         `INSERT INTO categories (
           id, name, type, parent_id, icon, color, image_uri, is_default, is_archived, deleted_at, created_at, updated_at
@@ -182,7 +183,7 @@ export class SQLiteCategoryRepository implements ICategoryRepository {
 
     const now = new Date().toISOString();
 
-    await db.withTransactionAsync(async () => {
+    await runInSerializedTransaction(db, async () => {
       await db.runAsync(
         `UPDATE categories
          SET name = ?, parent_id = ?, icon = ?, color = ?, image_uri = ?, is_archived = ?, updated_at = ?

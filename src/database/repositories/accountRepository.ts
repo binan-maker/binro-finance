@@ -14,7 +14,9 @@ import type { Account, AccountType } from '@/types/models';
 import { generateUUID } from '@/utils/uuid';
 
 import { mapAccountRow } from './mappers';
+import { hasTable } from './schemaHelpers';
 import { enqueueOutboxChangeIfLinked } from './syncRepository';
+import { runInSerializedTransaction } from './writeLock';
 
 const VALID_ACCOUNT_TYPES: readonly AccountType[] = [
   'cash',
@@ -173,7 +175,7 @@ export class SQLiteAccountRepository implements IAccountRepository {
     let accountId = deterministicDefaultAccountId(normalized);
     let createdOrUpdated = false;
 
-    await db.withTransactionAsync(async () => {
+    await runInSerializedTransaction(db, async () => {
       const existingDefault = await db.getFirstAsync<AccountRow>(
         `SELECT * FROM accounts
          WHERE UPPER(currency_code) = UPPER(?)
@@ -283,11 +285,13 @@ export class SQLiteAccountRepository implements IAccountRepository {
     const db = await this.getDb();
     const now = new Date().toISOString();
 
-    await db.withTransactionAsync(async () => {
+    await runInSerializedTransaction(db, async () => {
       const txCountRow = await db.getFirstAsync<{ cnt: number }>(
         'SELECT COUNT(*) AS cnt FROM transactions',
       );
       if ((txCountRow?.cnt ?? 0) === 0) {
+        const hasPotsTable = await hasTable(db, 'savings_pots');
+        const hasPotOpsTable = await hasTable(db, 'savings_pot_operations');
         const untouchedPlaceholders = await db.getAllAsync<Pick<AccountRow, 'id' | 'currency_code'>>(
           `SELECT id, currency_code FROM accounts
            WHERE deleted_at IS NULL
@@ -299,14 +303,18 @@ export class SQLiteAccountRepository implements IAccountRepository {
           normalized,
         );
         for (const row of untouchedPlaceholders) {
-          const potLinkRef = await db.getFirstAsync<{ cnt: number }>(
-            'SELECT COUNT(*) AS cnt FROM savings_pots WHERE linked_account_id = ?',
-            row.id,
-          );
-          const potOpRef = await db.getFirstAsync<{ cnt: number }>(
-            'SELECT COUNT(*) AS cnt FROM savings_pot_operations WHERE source_account_id = ?',
-            row.id,
-          );
+          const potLinkRef = hasPotsTable
+            ? await db.getFirstAsync<{ cnt: number }>(
+                'SELECT COUNT(*) AS cnt FROM savings_pots WHERE linked_account_id = ?',
+                row.id,
+              )
+            : null;
+          const potOpRef = hasPotOpsTable
+            ? await db.getFirstAsync<{ cnt: number }>(
+                'SELECT COUNT(*) AS cnt FROM savings_pot_operations WHERE source_account_id = ?',
+                row.id,
+              )
+            : null;
           if ((potLinkRef?.cnt ?? 0) === 0 && (potOpRef?.cnt ?? 0) === 0) {
             await db.runAsync('DELETE FROM accounts WHERE id = ?', row.id);
           }
@@ -319,22 +327,30 @@ export class SQLiteAccountRepository implements IAccountRepository {
       name: 'Cash',
     });
     if (target.name !== 'Cash' && target.id === deterministicDefaultAccountId(normalized)) {
-      const conflict = await db.getFirstAsync<{ id: string }>(
-        `SELECT id FROM accounts
-         WHERE LOWER(name) = 'cash' AND UPPER(currency_code) = UPPER(?)
-           AND id != ? AND deleted_at IS NULL
-         LIMIT 1`,
-        normalized,
-        target.id,
-      );
-      if (!conflict) {
-        await db.runAsync(
-          'UPDATE accounts SET name = ?, updated_at = ? WHERE id = ?',
-          'Cash',
-          now,
+      await runInSerializedTransaction(db, async () => {
+        const conflict = await db.getFirstAsync<{ id: string }>(
+          `SELECT id FROM accounts
+           WHERE LOWER(name) = 'cash' AND UPPER(currency_code) = UPPER(?)
+             AND id != ? AND deleted_at IS NULL
+           LIMIT 1`,
+          normalized,
           target.id,
         );
-      }
+        if (!conflict) {
+          await db.runAsync(
+            'UPDATE accounts SET name = ?, updated_at = ? WHERE id = ?',
+            'Cash',
+            now,
+            target.id,
+          );
+          await enqueueOutboxChangeIfLinked(db, {
+            entityType: 'account',
+            entityId: target.id,
+            operation: 'upsert',
+            localUpdatedAt: now,
+          });
+        }
+      });
     }
 
     return (await this.getById(target.id)) ?? target;
@@ -382,7 +398,7 @@ export class SQLiteAccountRepository implements IAccountRepository {
     const color = input.color?.trim() || DEFAULT_ACCOUNT_COLOR_BY_TYPE[input.type];
     const includeInNetWorth = input.includeInNetWorth !== undefined ? input.includeInNetWorth : true;
 
-    await db.withTransactionAsync(async () => {
+    await runInSerializedTransaction(db, async () => {
       const existingDefault = await db.getFirstAsync<Pick<AccountRow, 'id'>>(
         `SELECT id FROM accounts
          WHERE UPPER(currency_code) = UPPER(?)
@@ -491,14 +507,20 @@ export class SQLiteAccountRepository implements IAccountRepository {
         id,
         id,
       );
-      const potLinkRef = await db.getFirstAsync<{ cnt: number }>(
-        'SELECT COUNT(*) AS cnt FROM savings_pots WHERE linked_account_id = ?',
-        id,
-      );
-      const potOpRef = await db.getFirstAsync<{ cnt: number }>(
-        'SELECT COUNT(*) AS cnt FROM savings_pot_operations WHERE source_account_id = ?',
-        id,
-      );
+      const hasPotsTable = await hasTable(db, 'savings_pots');
+      const hasPotOpsTable = await hasTable(db, 'savings_pot_operations');
+      const potLinkRef = hasPotsTable
+        ? await db.getFirstAsync<{ cnt: number }>(
+            'SELECT COUNT(*) AS cnt FROM savings_pots WHERE linked_account_id = ?',
+            id,
+          )
+        : null;
+      const potOpRef = hasPotOpsTable
+        ? await db.getFirstAsync<{ cnt: number }>(
+            'SELECT COUNT(*) AS cnt FROM savings_pot_operations WHERE source_account_id = ?',
+            id,
+          )
+        : null;
       if (
         (txRef?.cnt ?? 0) > 0 ||
         (transferRef?.cnt ?? 0) > 0 ||
@@ -600,7 +622,7 @@ export class SQLiteAccountRepository implements IAccountRepository {
     }
 
     const now = new Date().toISOString();
-    await db.withTransactionAsync(async () => {
+    await runInSerializedTransaction(db, async () => {
       let nextIsDefault =
         input.isDefault !== undefined ? input.isDefault : existing.isDefault;
       if (nextType === 'credit_card') {
@@ -804,36 +826,54 @@ export class SQLiteAccountRepository implements IAccountRepository {
     }
 
     const db = await this.getDb();
-    const txRef = await db.getFirstAsync<{ cnt: number }>(
-      'SELECT COUNT(*) AS cnt FROM transactions WHERE account_id = ?',
-      id,
-    );
-    const transferRef = await db.getFirstAsync<{ cnt: number }>(
-      'SELECT COUNT(*) AS cnt FROM transfers WHERE from_account_id = ? OR to_account_id = ?',
-      id,
-      id,
-    );
-    const potLinkRef = await db.getFirstAsync<{ cnt: number }>(
-      'SELECT COUNT(*) AS cnt FROM savings_pots WHERE linked_account_id = ?',
-      id,
-    );
-    const potOpRef = await db.getFirstAsync<{ cnt: number }>(
-      'SELECT COUNT(*) AS cnt FROM savings_pot_operations WHERE source_account_id = ?',
-      id,
-    );
-    if (
-      (txRef?.cnt ?? 0) > 0 ||
-      (transferRef?.cnt ?? 0) > 0 ||
-      (potLinkRef?.cnt ?? 0) > 0 ||
-      (potOpRef?.cnt ?? 0) > 0
-    ) {
-      throw new Error(
-        'Accounts with transactions, transfers, or savings pot activity cannot be deleted. Archive this account instead.',
-      );
-    }
-
     const now = new Date().toISOString();
-    await db.withTransactionAsync(async () => {
+    await runInSerializedTransaction(db, async () => {
+      const current = await db.getFirstAsync<AccountRow>(
+        'SELECT * FROM accounts WHERE id = ? AND deleted_at IS NULL LIMIT 1',
+        id,
+      );
+      if (!current) {
+        return;
+      }
+      if (current.is_default === 1) {
+        throw new Error(
+          'Default accounts cannot be deleted. Set another account as default first.',
+        );
+      }
+      const txRef = await db.getFirstAsync<{ cnt: number }>(
+        'SELECT COUNT(*) AS cnt FROM transactions WHERE account_id = ?',
+        id,
+      );
+      const transferRef = await db.getFirstAsync<{ cnt: number }>(
+        'SELECT COUNT(*) AS cnt FROM transfers WHERE from_account_id = ? OR to_account_id = ?',
+        id,
+        id,
+      );
+      const hasPotsTable = await hasTable(db, 'savings_pots');
+      const hasPotOpsTable = await hasTable(db, 'savings_pot_operations');
+      const potLinkRef = hasPotsTable
+        ? await db.getFirstAsync<{ cnt: number }>(
+            'SELECT COUNT(*) AS cnt FROM savings_pots WHERE linked_account_id = ?',
+            id,
+          )
+        : null;
+      const potOpRef = hasPotOpsTable
+        ? await db.getFirstAsync<{ cnt: number }>(
+            'SELECT COUNT(*) AS cnt FROM savings_pot_operations WHERE source_account_id = ?',
+            id,
+          )
+        : null;
+      if (
+        (txRef?.cnt ?? 0) > 0 ||
+        (transferRef?.cnt ?? 0) > 0 ||
+        (potLinkRef?.cnt ?? 0) > 0 ||
+        (potOpRef?.cnt ?? 0) > 0
+      ) {
+        throw new Error(
+          'Accounts with transactions, transfers, or savings pot activity cannot be deleted. Archive this account instead.',
+        );
+      }
+
       await db.runAsync(
         'UPDATE accounts SET deleted_at = ?, is_default = 0, updated_at = ? WHERE id = ?',
         now,

@@ -415,7 +415,17 @@ function createMockSupabaseClient() {
                   op.operation_type === 'expense_spend' &&
                   !op.deleted_at,
               );
-              if (activePotSpend && !stored.deleted_at) {
+              if (activePotSpend) {
+                if (stored.deleted_at) {
+                  return {
+                    data: null,
+                    error: {
+                      code: 'P0001',
+                      message:
+                        'Cannot soft-delete transaction while active pot spend operation exists (trg_transactions_pot_spend_guard)',
+                    },
+                  };
+                }
                 const targetAcc = (remoteState.tables.accounts ?? []).find(
                   (a) => a.user_id === stored.user_id && a.id === stored.account_id,
                 );
@@ -3697,6 +3707,137 @@ describe('Phase 8: V5 Sync, Auth, Media, Security, Privacy Analytics, Entitlemen
       expect(
         remoteState.tables.accounts.some((r) => r.user_id === 'user-stage5-1'),
       ).toBe(false);
+    } finally {
+      process.env.EXPO_PUBLIC_SUPABASE_URL = prevUrl;
+      process.env.EXPO_PUBLIC_SUPABASE_PUBLISHABLE_KEY = prevKey;
+      process.env.EXPO_PUBLIC_GOOGLE_WEB_CLIENT_ID = prevGoogle;
+    }
+  });
+
+  test('Stage 5 Guard Recovery: soft-deleting pot-funded expense retries tombstone-first across >100-item outbox batch boundaries', async () => {
+    const prevUrl = process.env.EXPO_PUBLIC_SUPABASE_URL;
+    const prevKey = process.env.EXPO_PUBLIC_SUPABASE_PUBLISHABLE_KEY;
+    const prevGoogle = process.env.EXPO_PUBLIC_GOOGLE_WEB_CLIENT_ID;
+    process.env.EXPO_PUBLIC_SUPABASE_URL = 'https://abcxyz.supabase.co';
+    process.env.EXPO_PUBLIC_SUPABASE_PUBLISHABLE_KEY = 'sb_publishable_real_12345';
+    process.env.EXPO_PUBLIC_GOOGLE_WEB_CLIENT_ID = '123456-abc.apps.googleusercontent.com';
+
+    try {
+      const { getExpenseSpendOperationForTransaction } = await import(
+        '@/services/calculations/financialCalculations'
+      );
+
+      useAppStore.setState({
+        isInitialized: false,
+        isLoading: false,
+        authUser: null,
+        authBusy: false,
+        accountSwitchConflict: null,
+        lastUsedAccountByTypeCurrency: {},
+      });
+      await useAppStore.getState().initializeApp();
+
+      const bank = await useAppStore.getState().createAccount({
+        name: 'Batch Bank',
+        type: 'bank',
+        currencyCode: 'INR',
+        openingBalanceMinor: 50000,
+      });
+      const pot = await useAppStore.getState().createSavingsPot({
+        name: 'Batch Pot',
+        currencyCode: 'INR',
+        linkedAccountId: bank.id,
+      });
+      await useAppStore.getState().allocateToPot({
+        potId: pot.id,
+        sourceAccountId: bank.id,
+        amountMinor: 20000,
+        currencyCode: 'INR',
+        operationDate: '2026-11-25',
+      });
+      const potTx = await useAppStore.getState().createTransaction({
+        type: 'expense',
+        title: 'Batch Expense',
+        amountMinor: 4000,
+        currencyCode: 'INR',
+        accountId: bank.id,
+        savingsPotId: pot.id,
+        requireExplicitAccount: true,
+        categoryId: 'cat-exp-shopping',
+        categoryNameSnapshot: 'Shopping',
+        paymentMethodId: 'pm-bank',
+        paymentMethod: 'Bank Transfer',
+        transactionDate: '2026-11-26',
+      });
+      const spendOp = getExpenseSpendOperationForTransaction(
+        potTx.id,
+        useAppStore.getState().savingsPotOperations,
+      )!;
+
+      const validJwt = createUnsignedTestJwt({
+        sub: 'g-s5-batch',
+        email: 'stage5batch@example.com',
+      });
+      remoteState.signInWithIdTokenHandler = async () => {
+        const user = {
+          id: 'user-stage5-batch',
+          email: 'stage5batch@example.com',
+          created_at: '2026-01-01T00:00:00.000Z',
+          last_sign_in_at: '2026-11-29T00:00:00.000Z',
+          user_metadata: { full_name: 'Batch User' },
+        };
+        return {
+          data: { user, session: { access_token: 'tok-s5-batch', user } },
+          error: null,
+        };
+      };
+      mockGoogleSignInBehavior = async () => ({
+        type: 'success',
+        data: {
+          idToken: validJwt,
+          user: { id: 'g-s5-batch', email: 'stage5batch@example.com', name: 'Batch User', photo: null },
+        },
+      });
+
+      const signInRes = await useAppStore.getState().signInWithGoogle();
+      expect(signInRes.status).toBe('success');
+
+      // Delete the synced pot-funded expense locally -> both transaction & savings_pot_operation are soft-deleted.
+      await useAppStore.getState().deleteTransaction(potTx.id);
+
+      // Force outbox ordering across a >100-item boundary: transaction delete in batch 1,
+      // 105 unrelated tags between them, and savings_pot_operation delete in batch 2.
+      await activeTestDb?.runAsync(
+        `UPDATE sync_outbox SET created_at = '2020-01-01T00:00:00.000Z'
+         WHERE entity_type = 'transaction' AND entity_id = ?`,
+        potTx.id,
+      );
+      for (let i = 0; i < 105; i += 1) {
+        const tag = await repositories.tags.create({
+          name: `FillerTag-${i}`,
+          color: '#10B981',
+        });
+        await activeTestDb?.runAsync(
+          `UPDATE sync_outbox SET created_at = ?
+           WHERE entity_type = 'tag' AND entity_id = ?`,
+          `2021-01-01T00:01:${String(i).padStart(2, '0')}.000Z`,
+          tag.id,
+        );
+      }
+      await activeTestDb?.runAsync(
+        `UPDATE sync_outbox SET created_at = '2025-01-01T00:00:00.000Z'
+         WHERE entity_type = 'savings_pot_operation' AND entity_id = ?`,
+        spendOp.id,
+      );
+
+      const syncRes = await useAppStore.getState().syncNow();
+      expect(syncRes.status).toBe('synced');
+      expect(
+        remoteState.tables.transactions.find((r) => r.id === potTx.id)?.deleted_at,
+      ).toBeTruthy();
+      expect(
+        remoteState.tables.savings_pot_operations.find((r) => r.id === spendOp.id)?.deleted_at,
+      ).toBeTruthy();
     } finally {
       process.env.EXPO_PUBLIC_SUPABASE_URL = prevUrl;
       process.env.EXPO_PUBLIC_SUPABASE_PUBLISHABLE_KEY = prevKey;

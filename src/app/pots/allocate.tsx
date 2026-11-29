@@ -155,6 +155,8 @@ export default function AllocateToPotScreen() {
         ? calculateAccountReservedInPotsMinor(
             selectedAccount.id,
             savingsPotOperations,
+            null,
+            selectedAccount.currencyCode,
           )
         : 0,
     [selectedAccount, savingsPotOperations],

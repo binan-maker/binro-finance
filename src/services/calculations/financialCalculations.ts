@@ -1616,18 +1616,52 @@ export function calculateAccountReservedInPotsMinor(
   accountId: string,
   potOperations: readonly SavingsPotOperation[],
   excludeOperationId?: string | null,
+  currencyCode?: string | null,
 ): number {
-  let net = 0;
+  const normalizedCurrency = currencyCode?.trim().toUpperCase() || null;
+  const perPotNet = new Map<string, number>();
   for (const op of potOperations) {
     if (excludeOperationId && op.id === excludeOperationId) continue;
     if (op.sourceAccountId !== accountId) continue;
-    if (op.operationType === 'allocation') {
-      net += op.amountMinor;
-    } else if (op.operationType === 'release' || op.operationType === 'expense_spend') {
-      net -= op.amountMinor;
+    if (
+      normalizedCurrency &&
+      (op.currencyCode || normalizedCurrency).trim().toUpperCase() !== normalizedCurrency
+    ) {
+      continue;
+    }
+    if (op.operationType === 'allocation' && op.destinationPotId) {
+      perPotNet.set(
+        op.destinationPotId,
+        (perPotNet.get(op.destinationPotId) ?? 0) + op.amountMinor,
+      );
+    } else if (
+      (op.operationType === 'release' || op.operationType === 'expense_spend') &&
+      op.sourcePotId
+    ) {
+      perPotNet.set(
+        op.sourcePotId,
+        (perPotNet.get(op.sourcePotId) ?? 0) - op.amountMinor,
+      );
+    } else if (op.operationType === 'pot_transfer') {
+      if (op.sourcePotId) {
+        perPotNet.set(
+          op.sourcePotId,
+          (perPotNet.get(op.sourcePotId) ?? 0) - op.amountMinor,
+        );
+      }
+      if (op.destinationPotId) {
+        perPotNet.set(
+          op.destinationPotId,
+          (perPotNet.get(op.destinationPotId) ?? 0) + op.amountMinor,
+        );
+      }
     }
   }
-  return Math.max(0, net);
+  let reserved = 0;
+  for (const net of perPotNet.values()) {
+    if (net > 0) reserved += net;
+  }
+  return reserved;
 }
 
 /**
@@ -1657,6 +1691,7 @@ export function calculateAccountUnreservedBalanceMinor(
     account.id,
     potOperations,
     options?.excludeOperationId,
+    account.currencyCode,
   );
   return actualBalanceMinor - reservedMinor;
 }
@@ -1669,11 +1704,19 @@ export function calculatePotBalanceOnAccountMinor(
   accountId: string,
   potOperations: readonly SavingsPotOperation[],
   excludeOperationId?: string | null,
+  currencyCode?: string | null,
 ): number {
+  const normalizedCurrency = currencyCode?.trim().toUpperCase() || null;
   let net = 0;
   for (const op of potOperations) {
     if (excludeOperationId && op.id === excludeOperationId) continue;
     if (op.sourceAccountId !== accountId) continue;
+    if (
+      normalizedCurrency &&
+      (op.currencyCode || normalizedCurrency).trim().toUpperCase() !== normalizedCurrency
+    ) {
+      continue;
+    }
     if (op.operationType === 'allocation' && op.destinationPotId === potId) {
       net += op.amountMinor;
     } else if (
@@ -1793,6 +1836,7 @@ export function calculateAccountReservationSummary(
   potOperations: readonly SavingsPotOperation[],
   pots: readonly SavingsPot[],
 ): AccountReservationSummary {
+  const normalizedCurrency = account.currencyCode.trim().toUpperCase();
   const actualBalanceMinor = calculateAccountAvailableBalanceMinor(
     account,
     transactions,
@@ -1801,10 +1845,12 @@ export function calculateAccountReservationSummary(
   if (account.type === 'credit_card') {
     return {
       accountId: account.id,
-      currencyCode: account.currencyCode.trim().toUpperCase(),
+      currencyCode: normalizedCurrency,
       actualBalanceMinor: 0,
       reservedInPotsMinor: 0,
       unreservedAvailableMinor: 0,
+      isOverReserved: false,
+      overReservedMinor: 0,
       potBreakdown: [],
     };
   }
@@ -1814,6 +1860,9 @@ export function calculateAccountReservationSummary(
 
   for (const op of potOperations) {
     if (op.sourceAccountId !== account.id) continue;
+    if ((op.currencyCode || normalizedCurrency).trim().toUpperCase() !== normalizedCurrency) {
+      continue;
+    }
     if (op.operationType === 'allocation' && op.destinationPotId) {
       perPotNet.set(
         op.destinationPotId,
@@ -1865,12 +1914,16 @@ export function calculateAccountReservationSummary(
     return a.potName.localeCompare(b.potName);
   });
 
+  const overReservedMinor = Math.max(0, reservedInPotsMinor - actualBalanceMinor);
+
   return {
     accountId: account.id,
-    currencyCode: account.currencyCode.trim().toUpperCase(),
+    currencyCode: normalizedCurrency,
     actualBalanceMinor,
     reservedInPotsMinor,
     unreservedAvailableMinor: actualBalanceMinor - reservedInPotsMinor,
+    isOverReserved: overReservedMinor > 0,
+    overReservedMinor,
     potBreakdown,
   };
 }
@@ -1907,17 +1960,28 @@ export function summarizeCurrencyPots(params: {
 
   let totalAssetsMinor = 0;
   let totalUnreservedAssetsMinor = 0;
+  let overReservedAccountCount = 0;
+  let totalOverReservedMinor = 0;
   for (const acc of params.accounts) {
     if (acc.currencyCode.trim().toUpperCase() !== normalizedCurrency) continue;
     if (acc.type === 'credit_card') continue;
-    if (!acc.includeInNetWorth) continue;
     const bal = calculateAccountAvailableBalanceMinor(
       acc,
       params.transactions,
       params.transfers ?? [],
     );
+    const reservedOnAcc = calculateAccountReservedInPotsMinor(
+      acc.id,
+      params.potOperations,
+      null,
+      normalizedCurrency,
+    );
+    if (reservedOnAcc > bal) {
+      overReservedAccountCount += 1;
+      totalOverReservedMinor += reservedOnAcc - bal;
+    }
+    if (!acc.includeInNetWorth) continue;
     totalAssetsMinor += bal;
-    const reservedOnAcc = calculateAccountReservedInPotsMinor(acc.id, params.potOperations);
     totalUnreservedAssetsMinor += bal - reservedOnAcc;
   }
 
@@ -1927,6 +1991,9 @@ export function summarizeCurrencyPots(params: {
     totalReservedMinor,
     totalAssetsMinor,
     totalUnreservedAssetsMinor,
+    isOverReserved: overReservedAccountCount > 0,
+    overReservedAccountCount,
+    totalOverReservedMinor,
     activePotCount,
     archivedPotCount,
   };

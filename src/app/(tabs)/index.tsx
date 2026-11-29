@@ -144,6 +144,10 @@ export default function HomeScreen() {
     () => new Map(accounts.map((a) => [a.id, a])),
     [accounts],
   );
+  const potMap = useMemo(
+    () => new Map(savingsPots.map((p) => [p.id, p])),
+    [savingsPots],
+  );
 
   const recentTransactions = useMemo(
     () => transactions.slice(0, 5),
@@ -627,6 +631,7 @@ export default function HomeScreen() {
               transaction={tx}
               category={tx.categoryId ? categoryMap.get(tx.categoryId) : undefined}
               account={tx.accountId ? (accountMap.get(tx.accountId) ?? null) : null}
+              potName={tx.savingsPotId ? (potMap.get(tx.savingsPotId)?.name ?? null) : null}
               showAccountLabel
               catalog={currencies}
               subtitle={formatTransactionDateTimeRowLabel(

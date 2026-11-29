@@ -668,6 +668,8 @@ export class SQLiteSavingsPotRepository implements ISavingsPotRepository {
         potId,
         destinationAccountId,
         opRows.map(mapSavingsPotOperationRow),
+        null,
+        normalizedCurrency,
       );
       if (reservedOnAccount <= 0) {
         throw new Error(
@@ -792,6 +794,8 @@ export class SQLiteSavingsPotRepository implements ISavingsPotRepository {
         sourcePotId,
         sourceAccountId,
         opRows.map(mapSavingsPotOperationRow),
+        null,
+        normalizedCurrency,
       );
       if (reservedOnAccount <= 0) {
         throw new Error(

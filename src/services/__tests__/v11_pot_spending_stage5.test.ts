@@ -704,13 +704,16 @@ describe('BinRo Stage 5 Savings Allocation & Expense-Spending Integration (V11)'
     ).toBe(2000);
 
     // 3. Archive Pot A while tx is funded by Pot A:
-    // Decreasing amount 18,000 -> 10,000 allowed on historical archived pot; increasing 10,000 -> 15,000 rejected!
+    // Decreasing amount 18,000 -> 10,000 allowed on historical archived pot; increasing 10,000 -> 15,000 or switching account rejected!
     await repos.savingsPots.archivePot(potA.id);
     tx = await repos.transactions.update(tx.id, { amountMinor: 10000 });
     expect(tx.amountMinor).toBe(10000);
     await expectRejects(repos.transactions.update(tx.id, { amountMinor: 15000 }), /archived/i);
-    // Atomic rollback preserved 10,000 amount and active op
-    expect((await repos.transactions.getById(tx.id))?.amountMinor).toBe(10000);
+    await expectRejects(repos.transactions.update(tx.id, { accountId: bankB.id }), /archived/i);
+    // Atomic rollback preserved 10,000 amount, Bank A account, and active op
+    const afterRejectedArchivedEdit = await repos.transactions.getById(tx.id);
+    expect(afterRejectedArchivedEdit?.amountMinor).toBe(10000);
+    expect(afterRejectedArchivedEdit?.accountId).toBe(bankA.id);
     expect(
       calculatePotBalanceOnAccountMinor(
         potA.id,
@@ -915,6 +918,191 @@ describe('BinRo Stage 5 Savings Allocation & Expense-Spending Integration (V11)'
         await repos.savingsPots.getAllOperations(),
       ),
     ).toBe(8000);
+
+    // 3. Cross-repository parallel writes (pot spend + transfer + pot allocation) serialize cleanly without nested tx failures
+    const jpyCash = await repos.accounts.create({
+      name: 'JPY Cash',
+      type: 'cash',
+      currencyCode: 'JPY',
+      openingBalanceMinor: 5000,
+    });
+    const crossRepoResults = await Promise.allSettled([
+      repos.transactions.create({
+        type: 'expense',
+        title: 'Rail Pass',
+        amountMinor: 5000,
+        currencyCode: 'JPY',
+        accountId: jpyBank.id,
+        savingsPotId: jpyPot.id,
+        categoryId: 'cat-exp-travel',
+        categoryNameSnapshot: 'Travel',
+        paymentMethod: 'Bank Transfer',
+        transactionDate: '2026-11-25',
+      }),
+      repos.transfers.create({
+        kind: 'transfer',
+        fromAccountId: jpyBank.id,
+        toAccountId: jpyCash.id,
+        amountMinor: 10000,
+        currencyCode: 'JPY',
+        transferDate: '2026-11-25',
+      }),
+      repos.savingsPots.allocate({
+        potId: jpyPot.id,
+        sourceAccountId: jpyCash.id,
+        amountMinor: 2000,
+        currencyCode: 'JPY',
+        operationDate: '2026-11-25',
+      }),
+    ]);
+    expect(crossRepoResults.every((r) => r.status === 'fulfilled')).toBe(true);
+    expect(
+      calculateAccountReservedInPotsMinor(jpyBank.id, await repos.savingsPots.getAllOperations()),
+    ).toBe(3000);
+    expect(
+      calculateAccountReservedInPotsMinor(jpyCash.id, await repos.savingsPots.getAllOperations()),
+    ).toBe(2000);
+  });
+
+  test('prevents negative pot reservation across per-pot clamping and multi-device sync overdraft conflicts', async () => {
+    const bank = await repos.accounts.create({
+      name: 'Sync Bank',
+      type: 'bank',
+      currencyCode: 'INR',
+      openingBalanceMinor: 50000,
+    });
+    const potA = await repos.savingsPots.createPot({
+      name: 'Laptop',
+      currencyCode: 'INR',
+      linkedAccountId: bank.id,
+    });
+    const potB = await repos.savingsPots.createPot({
+      name: 'Emergency',
+      currencyCode: 'INR',
+      linkedAccountId: bank.id,
+    });
+    await repos.savingsPots.allocate({
+      potId: potA.id,
+      sourceAccountId: bank.id,
+      amountMinor: 10000,
+      currencyCode: 'INR',
+      operationDate: '2026-11-20',
+    });
+    await repos.savingsPots.allocate({
+      potId: potB.id,
+      sourceAccountId: bank.id,
+      amountMinor: 10000,
+      currencyCode: 'INR',
+      operationDate: '2026-11-20',
+    });
+
+    // Per-pot reservation sum clamps negative pots independently so Pot A never reduces Pot B
+    const syntheticOps = [
+      ...(await repos.savingsPots.getAllOperations()),
+      {
+        id: 'hypothetical-over-spend',
+        operationType: 'expense_spend' as const,
+        sourcePotId: potA.id,
+        destinationPotId: null,
+        sourceAccountId: bank.id,
+        transactionId: 'hyp-tx',
+        amountMinor: 15000,
+        currencyCode: 'INR',
+        operationDate: '2026-11-21',
+        note: null,
+        createdAt: '2026-11-21T00:00:00.000Z',
+        updatedAt: '2026-11-21T00:00:00.000Z',
+      },
+    ];
+    expect(calculateAccountReservedInPotsMinor(bank.id, syntheticOps)).toBe(10000);
+
+    // Local device spends 8,000 from Pot A while linked to user; remote device concurrently spent 7,000 offline from Pot A
+    await repos.sync.updateSyncState({
+      linkedUserId: 'user-stage5-neg-guard',
+      linkedUserEmail: 'neg@example.com',
+    });
+    const localTx = await repos.transactions.create({
+      type: 'expense',
+      title: 'Device A Spend',
+      amountMinor: 8000,
+      currencyCode: 'INR',
+      accountId: bank.id,
+      savingsPotId: potA.id,
+      categoryId: 'cat-exp-shopping',
+      categoryNameSnapshot: 'Shopping',
+      paymentMethod: 'Bank Transfer',
+      transactionDate: '2026-11-25',
+    });
+
+    const remoteStamp = '2099-03-01T00:00:00.000Z';
+    await repos.sync.applyRemoteBundle({
+      accounts: [],
+      savingsPots: [],
+      categories: [],
+      paymentMethods: [],
+      tags: [],
+      transactions: [
+        {
+          id: 'remote-overdraft-tx',
+          type: 'expense',
+          title: 'Device B Spend',
+          amountMinor: 7000,
+          currencyCode: 'INR',
+          accountId: bank.id,
+          categoryId: 'cat-exp-shopping',
+          categoryNameSnapshot: 'Shopping',
+          paymentMethodId: 'pm-bank',
+          paymentMethod: 'Bank Transfer',
+          transactionDate: '2026-11-25',
+          note: null,
+          deletedAt: null,
+          createdAt: remoteStamp,
+          updatedAt: remoteStamp,
+        },
+      ],
+      transfers: [],
+      savingsPotOperations: [
+        {
+          id: 'remote-overdraft-spend-op',
+          operationType: 'expense_spend',
+          sourcePotId: potA.id,
+          destinationPotId: null,
+          sourceAccountId: bank.id,
+          transactionId: 'remote-overdraft-tx',
+          amountMinor: 7000,
+          currencyCode: 'INR',
+          operationDate: '2026-11-25',
+          note: null,
+          deletedAt: null,
+          createdAt: remoteStamp,
+          updatedAt: remoteStamp,
+        },
+      ],
+      transactionTags: [],
+      budgets: [],
+    });
+
+    const opsAfter = await repos.savingsPots.getAllOperations();
+    const txsAfter = await repos.transactions.getAll();
+    // Both expense transactions remain preserved; conflicting newest expense_spend was detached cleanly!
+    expect(txsAfter.some((t) => t.id === localTx.id)).toBe(true);
+    expect(txsAfter.some((t) => t.id === 'remote-overdraft-tx')).toBe(true);
+    expect(txsAfter.find((t) => t.id === localTx.id)?.savingsPotId).toBe(potA.id);
+    expect(txsAfter.find((t) => t.id === 'remote-overdraft-tx')?.savingsPotId).toBeNull();
+    expect(calculatePotBalanceOnAccountMinor(potA.id, bank.id, opsAfter)).toBe(2000);
+    expect(calculatePotBalanceOnAccountMinor(potB.id, bank.id, opsAfter)).toBe(10000);
+
+    const outbox = await repos.sync.getPendingOutbox('user-stage5-neg-guard', 50);
+    expect(
+      outbox.some(
+        (item) =>
+          item.entity_type === 'savings_pot_operation' &&
+          item.entity_id === 'remote-overdraft-spend-op' &&
+          item.operation === 'delete',
+      ),
+    ).toBe(true);
+    const notifs = await repos.notifications.getAll();
+    expect(notifs.some((n) => n.title.includes('Savings pot sync conflict resolved'))).toBe(true);
   });
 
   test('supports Backup v9 roundtrip with expense_spend, legacy v8 compat, validation errors, and Stage 5 UI/SQL wiring', async () => {
@@ -1052,12 +1240,22 @@ describe('BinRo Stage 5 Savings Allocation & Expense-Spending Integration (V11)'
     expect(txForm).toContain('Pay from Savings Pot (Optional)');
     expect(txForm).toContain('PotPickerModal');
     expect(txForm).toContain('getEligiblePotsForExpense');
+    expect(txForm).toContain('invalidPotReason');
+    expect(txForm).toContain('Choose Another Pot');
+    expect(txForm).toContain('Remove Pot');
+
+    const formsIndex = fs.readFileSync(
+      path.join(repoRoot, 'src', 'components', 'forms', 'index.ts'),
+      'utf8',
+    );
+    expect(formsIndex).toContain('PotPickerModal');
 
     const txDetail = fs.readFileSync(
       path.join(repoRoot, 'src', 'app', 'transactions', '[id].tsx'),
       'utf8',
     );
     expect(txDetail).toContain('Paid from Pot');
+    expect(txDetail).toContain('Pot Amount Consumed');
     expect(txDetail).toContain('/pots/');
 
     const txRow = fs.readFileSync(
@@ -1066,6 +1264,12 @@ describe('BinRo Stage 5 Savings Allocation & Expense-Spending Integration (V11)'
     );
     expect(txRow).toContain('potName');
     expect(txRow).toContain('Pot:');
+
+    const homeScreen = fs.readFileSync(
+      path.join(repoRoot, 'src', 'app', '(tabs)', 'index.tsx'),
+      'utf8',
+    );
+    expect(homeScreen).toContain('potName=');
 
     const potDetail = fs.readFileSync(
       path.join(repoRoot, 'src', 'app', 'pots', '[id].tsx'),
@@ -1079,5 +1283,385 @@ describe('BinRo Stage 5 Savings Allocation & Expense-Spending Integration (V11)'
       'utf8',
     );
     expect(currencyScreen).toContain('savingsPotId');
+  });
+
+  test('enforces account over-reserved integrity state, multi-currency op scoping, chronological overdraft victim selection, and remote tx mismatch guards', async () => {
+    const bank = await repos.accounts.create({
+      name: 'Integrity Bank',
+      type: 'bank',
+      currencyCode: 'INR',
+      openingBalanceMinor: 10000,
+    });
+    const potA = await repos.savingsPots.createPot({
+      name: 'Travel Goal',
+      currencyCode: 'INR',
+      linkedAccountId: bank.id,
+    });
+    const potB = await repos.savingsPots.createPot({
+      name: 'Phone Goal',
+      currencyCode: 'INR',
+      linkedAccountId: bank.id,
+    });
+
+    await repos.savingsPots.allocate({
+      potId: potA.id,
+      sourceAccountId: bank.id,
+      amountMinor: 10000,
+      currencyCode: 'INR',
+      operationDate: '2026-11-20',
+    });
+
+    // Multi-currency safety: ignore an extraneous USD op pointing to the INR bank if currency filter is supplied
+    const mixedOps = [
+      ...(await repos.savingsPots.getAllOperations()),
+      {
+        id: 'foreign-op',
+        operationType: 'allocation' as const,
+        sourcePotId: null,
+        destinationPotId: potB.id,
+        sourceAccountId: bank.id,
+        transactionId: null,
+        amountMinor: 99999,
+        currencyCode: 'USD',
+        operationDate: '2026-11-20',
+        note: null,
+        createdAt: '2026-11-20T00:00:00.000Z',
+        updatedAt: '2026-11-20T00:00:00.000Z',
+      },
+    ];
+    expect(calculateAccountReservedInPotsMinor(bank.id, mixedOps, null, 'INR')).toBe(10000);
+    expect(calculatePotBalanceOnAccountMinor(potB.id, bank.id, mixedOps, null, 'INR')).toBe(0);
+
+    // Ordinary expense shrinks actual bank balance from 10,000 -> 4,000 while pot stays 10,000 reserved
+    const unreservedExp = await repos.transactions.create({
+      type: 'expense',
+      title: 'Groceries',
+      amountMinor: 6000,
+      currencyCode: 'INR',
+      accountId: bank.id,
+      categoryId: 'cat-exp-food',
+      categoryNameSnapshot: 'Food & Drink',
+      paymentMethod: 'Bank Transfer',
+      transactionDate: '2026-11-21',
+    });
+    const accounts = await repos.accounts.getAll();
+    const txs = await repos.transactions.getAll();
+    const ops = await repos.savingsPots.getAllOperations();
+
+    const reservationSummary = calculateAccountReservationSummary(bank, txs, [], ops, [potA]);
+    expect(reservationSummary.actualBalanceMinor).toBe(4000);
+    expect(reservationSummary.reservedInPotsMinor).toBe(10000);
+    expect(reservationSummary.unreservedAvailableMinor).toBe(-6000);
+    expect(reservationSummary.isOverReserved).toBe(true);
+    expect(reservationSummary.overReservedMinor).toBe(6000);
+
+    const currencySummary = summarizeCurrencyPots({
+      pots: [potA],
+      potOperations: ops,
+      accounts,
+      transactions: txs,
+      currencyCode: 'INR',
+    });
+    expect(currencySummary.isOverReserved).toBe(true);
+    expect(currencySummary.overReservedAccountCount).toBe(1);
+    expect(currencySummary.totalOverReservedMinor).toBe(6000);
+
+    // Clear the ordinary expense to bring bank back to 10,000
+    await repos.transactions.delete(unreservedExp.id);
+
+    await repos.sync.updateSyncState({
+      linkedUserId: 'user-stage5-audit',
+      linkedUserEmail: 'audit@example.com',
+    });
+
+    // Older legitimate expense_spend (8,000) vs newer offline release (5,000) on Pot A:
+    // Chronological overdraft resolution MUST keep the older expense_spend and detach the newer release!
+    const settledTx = await repos.transactions.create({
+      type: 'expense',
+      title: 'Flight Ticket',
+      amountMinor: 8000,
+      currencyCode: 'INR',
+      accountId: bank.id,
+      savingsPotId: potA.id,
+      categoryId: 'cat-exp-travel',
+      categoryNameSnapshot: 'Travel',
+      paymentMethod: 'Bank Transfer',
+      transactionDate: '2026-11-22',
+    });
+    const settledOp = getExpenseSpendOperationForTransaction(
+      settledTx.id,
+      await repos.savingsPots.getAllOperations(),
+    )!;
+    // Stamp settledOp earlier so the remote release is chronologically newer
+    await db.runAsync(
+      `UPDATE savings_pot_operations SET created_at = '2026-11-22T10:00:00.000Z', updated_at = '2026-11-22T10:00:00.000Z' WHERE id = ?`,
+      settledOp.id,
+    );
+
+    const newerReleaseStamp = '2026-11-22T14:00:00.000Z';
+    await repos.sync.applyRemoteBundle({
+      accounts: [],
+      savingsPots: [],
+      categories: [],
+      paymentMethods: [],
+      tags: [],
+      transactions: [],
+      transfers: [],
+      savingsPotOperations: [
+        {
+          id: 'newer-conflicting-release',
+          operationType: 'release',
+          sourcePotId: potA.id,
+          destinationPotId: null,
+          sourceAccountId: bank.id,
+          transactionId: null,
+          amountMinor: 5000,
+          currencyCode: 'INR',
+          operationDate: '2026-11-22',
+          note: 'Offline release',
+          deletedAt: null,
+          createdAt: newerReleaseStamp,
+          updatedAt: newerReleaseStamp,
+        },
+      ],
+      transactionTags: [],
+      budgets: [],
+    });
+
+    const opsPostConflict = await repos.savingsPots.getAllOperations();
+    expect(opsPostConflict.some((op) => op.id === settledOp.id)).toBe(true);
+    expect(opsPostConflict.some((op) => op.id === 'newer-conflicting-release')).toBe(false);
+    expect((await repos.transactions.getById(settledTx.id))?.savingsPotId).toBe(potA.id);
+    expect(calculatePotBalanceOnAccountMinor(potA.id, bank.id, opsPostConflict)).toBe(2000);
+
+    // Remote bundle deleting or altering amount of settledTx WITHOUT sending an op tombstone must not crash
+    // SQLite triggers and must cleanly detach the stale expense_spend op + enqueue outbox delete.
+    await repos.sync.applyRemoteBundle({
+      accounts: [],
+      savingsPots: [],
+      categories: [],
+      paymentMethods: [],
+      tags: [],
+      transactions: [
+        {
+          ...settledTx,
+          amountMinor: 9000,
+          deletedAt: null,
+          updatedAt: '2099-01-01T00:00:00.000Z',
+        },
+      ],
+      transfers: [],
+      savingsPotOperations: [],
+      transactionTags: [],
+      budgets: [],
+    });
+    expect((await repos.transactions.getById(settledTx.id))?.amountMinor).toBe(9000);
+    expect((await repos.transactions.getById(settledTx.id))?.savingsPotId).toBeNull();
+
+    // Now test remote soft-delete of a pot-funded tx without an op tombstone in bundle
+    const secondTx = await repos.transactions.create({
+      type: 'expense',
+      title: 'Hotel Room',
+      amountMinor: 3000,
+      currencyCode: 'INR',
+      accountId: bank.id,
+      savingsPotId: potA.id,
+      categoryId: 'cat-exp-travel',
+      categoryNameSnapshot: 'Travel',
+      paymentMethod: 'Bank Transfer',
+      transactionDate: '2026-11-23',
+    });
+    const secondSpendOp = getExpenseSpendOperationForTransaction(
+      secondTx.id,
+      await repos.savingsPots.getAllOperations(),
+    )!;
+    await repos.sync.applyRemoteBundle({
+      accounts: [],
+      savingsPots: [],
+      categories: [],
+      paymentMethods: [],
+      tags: [],
+      transactions: [
+        {
+          ...secondTx,
+          deletedAt: '2099-02-01T00:00:00.000Z',
+          updatedAt: '2099-02-01T00:00:00.000Z',
+        },
+      ],
+      transfers: [],
+      savingsPotOperations: [],
+      transactionTags: [],
+      budgets: [],
+    });
+    expect(await repos.transactions.getById(secondTx.id)).toBeNull();
+    const outboxAfterRemoteDelete = await repos.sync.getPendingOutbox('user-stage5-audit', 50);
+    expect(
+      outboxAfterRemoteDelete.some(
+        (o) =>
+          o.entity_type === 'savings_pot_operation' &&
+          o.entity_id === secondSpendOp.id &&
+          o.operation === 'delete',
+      ),
+    ).toBe(true);
+    expect(
+      outboxAfterRemoteDelete.some(
+        (o) =>
+          o.entity_type === 'savings_pot_operation' &&
+          o.entity_id === settledOp.id &&
+          o.operation === 'delete',
+      ),
+    ).toBe(true);
+
+    // Cross-repository concurrent writes including tags/settings/budgets serialize cleanly without SQLite lock errors
+    const parallelWrites = await Promise.allSettled([
+      repos.tags.create({ name: 'AuditTag', color: '#10B981' }),
+      repos.settings.update({ dateFormat: 'YYYY-MM-DD' }),
+      repos.budgets.upsert({
+        amountMinor: 25000,
+        currencyCode: 'INR',
+        period: 'monthly',
+        month: 11,
+        year: 2026,
+        categoryId: null,
+      }),
+      repos.transactions.create({
+        type: 'expense',
+        title: 'Taxi',
+        amountMinor: 1000,
+        currencyCode: 'INR',
+        accountId: bank.id,
+        savingsPotId: potA.id,
+        categoryId: 'cat-exp-travel',
+        categoryNameSnapshot: 'Travel',
+        paymentMethod: 'Bank Transfer',
+        transactionDate: '2026-11-24',
+      }),
+    ]);
+    expect(parallelWrites.every((r) => r.status === 'fulfilled')).toBe(true);
+  });
+
+  test('maintains V9 and V10 SQLite compatibility across transaction, account, backup, and sync repositories', async () => {
+    const buildDbAtVersion = async (targetVersion: number) => {
+      const targetDb = createBunSqliteAdapter();
+      await targetDb.execAsync('PRAGMA foreign_keys = ON;');
+      for (const m of MIGRATIONS.filter((item) => item.version <= targetVersion)) {
+        await m.up(targetDb);
+        await targetDb.execAsync(`PRAGMA user_version = ${m.version};`);
+      }
+      return {
+        targetDb,
+        targetRepos: createRepositories(async () => targetDb),
+      };
+    };
+
+    // V9 schema (pre-savings_pots / pre-savings_pot_operations)
+    const { targetRepos: v9Repos } = await buildDbAtVersion(9);
+    const v9Bank = await v9Repos.accounts.create({
+      name: 'V9 Bank',
+      type: 'bank',
+      currencyCode: 'INR',
+      openingBalanceMinor: 30000,
+    });
+    const v9Tx = await v9Repos.transactions.create({
+      type: 'expense',
+      title: 'V9 Expense',
+      amountMinor: 2000,
+      currencyCode: 'INR',
+      accountId: v9Bank.id,
+      categoryId: 'cat-exp-food',
+      categoryNameSnapshot: 'Food & Drink',
+      paymentMethod: 'Bank Transfer',
+      transactionDate: '2026-11-25',
+    });
+    expect(v9Tx.savingsPotId).toBeNull();
+    await v9Repos.transactions.update(v9Tx.id, { amountMinor: 2500 });
+    await v9Repos.accounts.update(v9Bank.id, { name: 'V9 Bank Updated' });
+    await v9Repos.sync.updateSyncState({
+      linkedUserId: 'user-v9',
+      linkedUserEmail: 'v9@example.com',
+    });
+    await v9Repos.sync.enqueueFullWorkspaceForMigration('user-v9');
+    expect(await v9Repos.sync.hasUserFinancialData()).toBe(true);
+    const v9Export = await v9Repos.backup.exportAll('5.0.0');
+    expect(v9Export.transactions.length).toBe(1);
+    await v9Repos.backup.clearAllData();
+    await v9Repos.backup.restoreFromBackup(v9Export, 'replace');
+    await v9Repos.sync.resetWorkspaceForAccountSwitch({ userId: 'user-v9-b', email: null });
+
+    // V10 schema (has savings_pots & savings_pot_operations, lacks transaction_id column)
+    const { targetRepos: v10Repos } = await buildDbAtVersion(10);
+    const v10Bank = await v10Repos.accounts.create({
+      name: 'V10 Bank',
+      type: 'bank',
+      currencyCode: 'INR',
+      openingBalanceMinor: 40000,
+    });
+    const v10Pot = await v10Repos.savingsPots.createPot({
+      name: 'V10 Pot',
+      currencyCode: 'INR',
+      linkedAccountId: v10Bank.id,
+    });
+    await v10Repos.savingsPots.allocate({
+      potId: v10Pot.id,
+      sourceAccountId: v10Bank.id,
+      amountMinor: 10000,
+      currencyCode: 'INR',
+      operationDate: '2026-11-25',
+    });
+    // Attempting pot spend on V10 rejects cleanly instead of executing bad SQL referencing missing transaction_id
+    await expectRejects(
+      v10Repos.transactions.create({
+        type: 'expense',
+        title: 'Blocked on V10',
+        amountMinor: 1000,
+        currencyCode: 'INR',
+        accountId: v10Bank.id,
+        savingsPotId: v10Pot.id,
+        categoryId: 'cat-exp-food',
+        categoryNameSnapshot: 'Food & Drink',
+        paymentMethod: 'Bank Transfer',
+        transactionDate: '2026-11-25',
+      }),
+      /V11/i,
+    );
+    const v10Export = await v10Repos.backup.exportAll('5.0.0');
+    expect(v10Export.savingsPotOperations?.length).toBe(1);
+    await v10Repos.backup.clearAllData();
+    await v10Repos.backup.restoreFromBackup(v10Export, 'replace');
+    await v10Repos.sync.applyRemoteBundle({
+      accounts: [],
+      savingsPots: [],
+      categories: [],
+      paymentMethods: [],
+      tags: [],
+      transactions: [],
+      transfers: [],
+      savingsPotOperations: [
+        {
+          id: 'v10-remote-alloc',
+          operationType: 'allocation',
+          sourcePotId: null,
+          destinationPotId: v10Pot.id,
+          sourceAccountId: v10Bank.id,
+          transactionId: null,
+          amountMinor: 5000,
+          currencyCode: 'INR',
+          operationDate: '2026-11-26',
+          note: null,
+          deletedAt: null,
+          createdAt: '2026-11-26T00:00:00.000Z',
+          updatedAt: '2026-11-26T00:00:00.000Z',
+        },
+      ],
+      transactionTags: [],
+      budgets: [],
+    });
+    expect(
+      calculatePotBalanceOnAccountMinor(
+        v10Pot.id,
+        v10Bank.id,
+        await v10Repos.savingsPots.getAllOperations(),
+      ),
+    ).toBe(15000);
   });
 });
