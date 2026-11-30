@@ -494,7 +494,11 @@ export function DynamicSpendingTrendChart({
         </Text>
       </View>
 
-      <View style={styles.trendBarsRow}>
+      <View
+        style={[
+          styles.trendBarsRow,
+          trend.points.length > 32 && styles.trendBarsRowDense,
+        ]}>
         {trend.points.map((pt) => {
           const barH =
             pt.amountMinor > 0
@@ -512,6 +516,7 @@ export function DynamicSpendingTrendChart({
                 <View
                   style={[
                     styles.trendBarFill,
+                    trend.points.length > 32 && styles.trendBarFillDense,
                     {
                       height: barH,
                       backgroundColor:
@@ -759,6 +764,9 @@ const styles = StyleSheet.create({
     alignItems: 'flex-end',
     gap: 3,
   },
+  trendBarsRowDense: {
+    gap: 1,
+  },
   trendBarSlot: {
     flex: 1,
     alignItems: 'center',
@@ -773,6 +781,10 @@ const styles = StyleSheet.create({
     maxWidth: 18,
     minWidth: 3,
     borderRadius: 4,
+  },
+  trendBarFillDense: {
+    minWidth: 1.5,
+    borderRadius: 2,
   },
   trendAxisLabels: {
     flexDirection: 'row',

@@ -499,6 +499,7 @@ export function validateBackupPayload(raw: unknown): ValidationResult<BackupPayl
       !isNonEmptyString(rec.name) ||
       (rec.type !== 'income' && rec.type !== 'expense') ||
       (rec.parentId !== undefined && rec.parentId !== null && !isNonEmptyString(rec.parentId)) ||
+      (isNonEmptyString(rec.parentId) && rec.parentId === rec.id) ||
       typeof rec.icon !== 'string' ||
       typeof rec.color !== 'string' ||
       (rec.imageUri !== undefined && rec.imageUri !== null && typeof rec.imageUri !== 'string') ||

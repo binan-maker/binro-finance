@@ -314,11 +314,35 @@ export class SQLiteSyncRepository implements ISyncRepository {
     const db = await this.getDb();
     const now = new Date().toISOString();
     return db.getAllAsync<SyncOutboxRow>(
-      `SELECT * FROM sync_outbox
-       WHERE workspace_user_id = ?
-         AND status IN ('pending', 'failed')
-         AND (next_retry_at IS NULL OR next_retry_at <= ?)
-       ORDER BY created_at ASC
+      `SELECT o.*
+       FROM sync_outbox o
+       LEFT JOIN categories c
+         ON o.entity_type = 'category' AND o.entity_id = c.id
+       WHERE o.workspace_user_id = ?
+         AND o.status IN ('pending', 'failed')
+         AND (o.next_retry_at IS NULL OR o.next_retry_at <= ?)
+       ORDER BY
+         CASE o.entity_type
+           WHEN 'profile' THEN 1
+           WHEN 'settings' THEN 2
+           WHEN 'account' THEN 3
+           WHEN 'savings_pot' THEN 4
+           WHEN 'category' THEN 5
+           WHEN 'payment_method' THEN 6
+           WHEN 'tag' THEN 7
+           WHEN 'budget' THEN 8
+           WHEN 'transaction' THEN 9
+           WHEN 'transfer' THEN 10
+           WHEN 'savings_pot_operation' THEN 11
+           WHEN 'transaction_tag' THEN 12
+           ELSE 99
+         END ASC,
+         CASE
+           WHEN o.entity_type = 'category' AND c.parent_id IS NOT NULL THEN 1
+           ELSE 0
+         END ASC,
+         o.created_at ASC,
+         o.id ASC
        LIMIT ?`,
       userId,
       now,

@@ -14,9 +14,12 @@ import type {
   Transfer,
 } from '@/types/models';
 import type {
+  AccountActivityItem,
+  AccountActivityReport,
   AccountBalanceSummary,
   AccountPotReservationItem,
   AccountReservationSummary,
+  ActiveBudgetsReport,
   BudgetHealthStatus,
   BudgetOverviewStats,
   BudgetProgress,
@@ -26,15 +29,22 @@ import type {
   CurrencyPotsSummary,
   CurrencySummary,
   DailyTotalItem,
+  DashboardAccountItem,
+  DashboardFinancialOverview,
   DashboardPeriod,
   FinancialSummary,
   LargestExpenseInsight,
   PeriodComparison,
   PeriodSummary,
   PotAccountBackingBreakdown,
+  RecentActivityItem,
   ReportAnalytics,
   ReportGranularity,
+  ReportPeriodComparison,
+  ReportPeriodPreset,
+  SavingsPotPeriodItem,
   SavingsPotSummary,
+  SavingsReport,
   SpendingTrendPoint,
   SpendingTrendSeries,
   TransactionFilterState,
@@ -402,18 +412,27 @@ export function summarizeAccountsByCurrency(
     .map((code) => summarizeCurrencyAccounts(accounts, transactions, code, transfers));
 }
 
+export interface DistinctCurrenciesExtraSources {
+  transfers?: readonly Transfer[];
+  pots?: readonly SavingsPot[];
+  budgets?: readonly Budget[];
+}
+
 export function getDistinctTransactionCurrencies(
   transactions: readonly Transaction[],
   preferredCurrency: string,
   openingCurrency?: string,
   accounts?: readonly Account[],
+  extraSources?: DistinctCurrenciesExtraSources,
 ): string[] {
+  const normalizedPreferred = preferredCurrency.trim().toUpperCase();
   const set = new Set<string>();
-  if (preferredCurrency) {
-    set.add(preferredCurrency.trim().toUpperCase());
+  if (normalizedPreferred) {
+    set.add(normalizedPreferred);
   }
   if (openingCurrency) {
-    set.add(openingCurrency.trim().toUpperCase());
+    const normalizedOpening = openingCurrency.trim().toUpperCase();
+    if (normalizedOpening) set.add(normalizedOpening);
   }
   if (accounts) {
     for (const acc of accounts) {
@@ -427,9 +446,30 @@ export function getDistinctTransactionCurrencies(
       set.add(tx.currencyCode.trim().toUpperCase());
     }
   }
+  if (extraSources?.transfers) {
+    for (const tr of extraSources.transfers) {
+      if (tr.currencyCode) {
+        set.add(tr.currencyCode.trim().toUpperCase());
+      }
+    }
+  }
+  if (extraSources?.pots) {
+    for (const pot of extraSources.pots) {
+      if (!pot.isArchived && pot.currencyCode) {
+        set.add(pot.currencyCode.trim().toUpperCase());
+      }
+    }
+  }
+  if (extraSources?.budgets) {
+    for (const budget of extraSources.budgets) {
+      if (budget.currencyCode) {
+        set.add(budget.currencyCode.trim().toUpperCase());
+      }
+    }
+  }
   return Array.from(set).sort((a, b) => {
-    if (a === preferredCurrency) return -1;
-    if (b === preferredCurrency) return 1;
+    if (a === normalizedPreferred) return -1;
+    if (b === normalizedPreferred) return 1;
     return a.localeCompare(b);
   });
 }
@@ -2065,3 +2105,768 @@ export function calculatePotExpenseSpendTotalMinor(
   }
   return total;
 }
+
+export function buildDashboardFinancialOverview(params: {
+  accounts: readonly Account[];
+  transactions: readonly Transaction[];
+  transfers: readonly Transfer[];
+  pots: readonly SavingsPot[];
+  potOperations: readonly SavingsPotOperation[];
+  currencyCode: string;
+}): DashboardFinancialOverview {
+  const normalizedCurrency =
+    params.currencyCode.trim().toUpperCase() || DEFAULT_CURRENCY_CODE;
+
+  const accountSummary = summarizeCurrencyAccounts(
+    params.accounts,
+    params.transactions,
+    normalizedCurrency,
+    params.transfers,
+  );
+  const potsSummary = summarizeCurrencyPots({
+    pots: params.pots,
+    potOperations: params.potOperations,
+    accounts: params.accounts,
+    transactions: params.transactions,
+    transfers: params.transfers,
+    currencyCode: normalizedCurrency,
+  });
+
+  let excludedFromNetWorthCount = 0;
+  const dashboardAccounts: DashboardAccountItem[] = [];
+
+  for (const accSummary of accountSummary.accounts) {
+    const acc = accSummary.account;
+    const isCredit = acc.type === 'credit_card';
+    const reservedInPotsMinor = isCredit
+      ? 0
+      : calculateAccountReservedInPotsMinor(
+          acc.id,
+          params.potOperations,
+          null,
+          normalizedCurrency,
+        );
+    const unreservedAvailableMinor = isCredit
+      ? 0
+      : accSummary.assetBalanceMinor - reservedInPotsMinor;
+    const overReservedMinor = isCredit
+      ? 0
+      : Math.max(0, reservedInPotsMinor - accSummary.assetBalanceMinor);
+    const actualBalanceMinor = isCredit
+      ? accSummary.creditSurplusMinor > 0
+        ? accSummary.creditSurplusMinor
+        : -accSummary.debtMinor
+      : accSummary.assetBalanceMinor;
+
+    const hasNonZeroSnapshot =
+      accSummary.assetBalanceMinor !== 0 ||
+      accSummary.debtMinor !== 0 ||
+      accSummary.creditSurplusMinor !== 0 ||
+      reservedInPotsMinor !== 0;
+
+    if (!acc.isArchived && !acc.includeInNetWorth) {
+      excludedFromNetWorthCount += 1;
+    }
+
+    if (acc.isArchived && !hasNonZeroSnapshot) {
+      continue;
+    }
+
+    dashboardAccounts.push({
+      account: acc,
+      currencyCode: normalizedCurrency,
+      actualBalanceMinor,
+      assetBalanceMinor: accSummary.assetBalanceMinor,
+      debtMinor: accSummary.debtMinor,
+      creditSurplusMinor: accSummary.creditSurplusMinor,
+      creditLimitMinor: accSummary.creditLimitMinor,
+      reservedInPotsMinor,
+      unreservedAvailableMinor,
+      isOverReserved: overReservedMinor > 0,
+      overReservedMinor,
+    });
+  }
+
+  dashboardAccounts.sort((a, b) => {
+    if (a.account.isArchived !== b.account.isArchived) {
+      return a.account.isArchived ? 1 : -1;
+    }
+    const aCredit = a.account.type === 'credit_card';
+    const bCredit = b.account.type === 'credit_card';
+    if (aCredit !== bCredit) return aCredit ? 1 : -1;
+    if (a.account.isDefault !== b.account.isDefault) {
+      return a.account.isDefault ? -1 : 1;
+    }
+    if (a.account.sortOrder !== b.account.sortOrder) {
+      return a.account.sortOrder - b.account.sortOrder;
+    }
+    return a.account.name.localeCompare(b.account.name);
+  });
+
+  return {
+    currencyCode: normalizedCurrency,
+    netWorthMinor: accountSummary.netPositionMinor,
+    totalAssetsMinor: accountSummary.totalAssetsMinor,
+    totalDebtMinor: accountSummary.totalDebtMinor,
+    totalCreditSurplusMinor: accountSummary.totalCreditSurplusMinor,
+    totalReservedMinor: potsSummary.totalReservedMinor,
+    totalUnreservedAssetsMinor: potsSummary.totalUnreservedAssetsMinor,
+    isOverReserved: potsSummary.isOverReserved,
+    overReservedAccountCount: potsSummary.overReservedAccountCount,
+    totalOverReservedMinor: potsSummary.totalOverReservedMinor,
+    activeAccountCount: accountSummary.activeAccountCount,
+    archivedAccountCount: accountSummary.archivedAccountCount,
+    excludedFromNetWorthCount,
+    creditCardCount: accountSummary.creditCardCount,
+    accounts: dashboardAccounts,
+  };
+}
+
+export function calculateReportPeriodComparison(params: {
+  transactions: readonly Transaction[];
+  categories: readonly Category[];
+  currencyCode: string;
+  startDate: string;
+  endDate: string;
+  categoryId?: string | null;
+  preset?: ReportPeriodPreset;
+  referenceToday?: string;
+}): ReportPeriodComparison | null {
+  if (params.preset === 'all_time') {
+    return null;
+  }
+
+  const normalized = normalizeDateRange(params.startDate, params.endDate, params.referenceToday);
+  const { startDate, endDate } = normalized;
+  const normalizedCurrency =
+    params.currencyCode.trim().toUpperCase() || DEFAULT_CURRENCY_CODE;
+  const today =
+    params.referenceToday && isValidISODate(params.referenceToday)
+      ? params.referenceToday
+      : getTodayISODate();
+
+  const allowedCategoryIds = new Set<string>();
+  if (params.categoryId) {
+    allowedCategoryIds.add(params.categoryId);
+    for (const c of params.categories) {
+      if (c.parentId === params.categoryId) {
+        allowedCategoryIds.add(c.id);
+      }
+    }
+  }
+
+  const scopedTxs = params.transactions.filter((tx) => {
+    if ((tx.currencyCode || normalizedCurrency).trim().toUpperCase() !== normalizedCurrency) {
+      return false;
+    }
+    if (allowedCategoryIds.size > 0) {
+      if (!tx.categoryId || !allowedCategoryIds.has(tx.categoryId)) {
+        return false;
+      }
+    }
+    return true;
+  });
+
+  let currentStartDate = startDate;
+  let currentEndDate = endDate;
+  let previousStartDate: string;
+  let previousEndDate: string;
+  let comparisonLabel = 'vs prior period';
+
+  const hasFutureTxInWindow =
+    today >= startDate &&
+    today < endDate &&
+    scopedTxs.some((tx) => tx.transactionDate > today && tx.transactionDate <= endDate);
+
+  if (params.preset === 'this_month') {
+    const startParts = parseISODateParts(startDate);
+    const prevMonth = startParts.month === 1 ? 12 : startParts.month - 1;
+    const prevYear = startParts.month === 1 ? startParts.year - 1 : startParts.year;
+    const prevRange = getMonthRange(prevYear, prevMonth);
+
+    if (today >= startDate && today < endDate && !hasFutureTxInWindow) {
+      const refParts = parseISODateParts(today);
+      const prevMaxDay = Math.min(refParts.day, getDaysInMonth(prevYear, prevMonth));
+      currentEndDate = today;
+      previousStartDate = prevRange.startDate;
+      previousEndDate = toISODate(prevYear, prevMonth, prevMaxDay);
+      comparisonLabel = 'vs same period last month';
+    } else {
+      previousStartDate = prevRange.startDate;
+      previousEndDate = prevRange.endDate;
+      comparisonLabel = 'vs last month';
+    }
+  } else if (params.preset === 'this_year') {
+    const startParts = parseISODateParts(startDate);
+    const prevYear = startParts.year - 1;
+    if (today >= startDate && today < endDate && !hasFutureTxInWindow) {
+      const refParts = parseISODateParts(today);
+      const prevMaxDay = Math.min(
+        refParts.day,
+        getDaysInMonth(prevYear, refParts.month),
+      );
+      currentEndDate = today;
+      previousStartDate = toISODate(prevYear, 1, 1);
+      previousEndDate = toISODate(prevYear, refParts.month, prevMaxDay);
+      comparisonLabel = 'vs same period last year';
+    } else {
+      previousStartDate = toISODate(prevYear, 1, 1);
+      previousEndDate = toISODate(prevYear, 12, 31);
+      comparisonLabel = 'vs last year';
+    }
+  } else {
+    const spanDays = Math.max(0, diffDaysISODate(currentStartDate, currentEndDate));
+    previousEndDate = addDaysToISODate(currentStartDate, -1);
+    previousStartDate = addDaysToISODate(previousEndDate, -spanDays);
+    if (params.preset === 'today') {
+      comparisonLabel = 'vs yesterday';
+    } else if (params.preset === 'last_7') {
+      comparisonLabel = 'vs previous 7 days';
+    } else if (params.preset === 'last_30') {
+      comparisonLabel = 'vs previous 30 days';
+    }
+  }
+
+  let currentExpensesMinor = 0;
+  let currentIncomeMinor = 0;
+  let previousExpensesMinor = 0;
+  let previousIncomeMinor = 0;
+
+  for (const tx of scopedTxs) {
+    if (tx.transactionDate >= currentStartDate && tx.transactionDate <= currentEndDate) {
+      if (tx.type === 'expense') {
+        currentExpensesMinor += tx.amountMinor;
+      } else {
+        currentIncomeMinor += tx.amountMinor;
+      }
+    }
+    if (tx.transactionDate >= previousStartDate && tx.transactionDate <= previousEndDate) {
+      if (tx.type === 'expense') {
+        previousExpensesMinor += tx.amountMinor;
+      } else {
+        previousIncomeMinor += tx.amountMinor;
+      }
+    }
+  }
+
+  const expenseDiffMinor = currentExpensesMinor - previousExpensesMinor;
+  const expensePercentageChange =
+    previousExpensesMinor > 0
+      ? Math.round((expenseDiffMinor / previousExpensesMinor) * 10000) / 100
+      : null;
+  const expenseDirection: 'up' | 'down' | 'flat' =
+    expenseDiffMinor > 0 ? 'up' : expenseDiffMinor < 0 ? 'down' : 'flat';
+
+  return {
+    currencyCode: normalizedCurrency,
+    currentStartDate,
+    currentEndDate,
+    previousStartDate,
+    previousEndDate,
+    comparisonLabel,
+    currentExpensesMinor,
+    previousExpensesMinor,
+    expenseDiffMinor,
+    expensePercentageChange,
+    expenseDirection,
+    currentIncomeMinor,
+    previousIncomeMinor,
+    incomeDiffMinor: currentIncomeMinor - previousIncomeMinor,
+    currentNetMinor: calculateNetMovementMinor(currentIncomeMinor, currentExpensesMinor),
+    previousNetMinor: calculateNetMovementMinor(previousIncomeMinor, previousExpensesMinor),
+  };
+}
+
+export function buildAccountActivityReport(params: {
+  accounts: readonly Account[];
+  transactions: readonly Transaction[];
+  transfers: readonly Transfer[];
+  potOperations: readonly SavingsPotOperation[];
+  currencyCode: string;
+  startDate: string;
+  endDate: string;
+}): AccountActivityReport {
+  const normalizedCurrency =
+    params.currencyCode.trim().toUpperCase() || DEFAULT_CURRENCY_CODE;
+  const { startDate, endDate } = normalizeDateRange(params.startDate, params.endDate);
+
+  const scopedAccounts = params.accounts.filter(
+    (a) => a.currencyCode.trim().toUpperCase() === normalizedCurrency,
+  );
+  const accountSummary = summarizeCurrencyAccounts(
+    params.accounts,
+    params.transactions,
+    normalizedCurrency,
+    params.transfers,
+  );
+  const summaryById = new Map(
+    accountSummary.accounts.map((item) => [item.account.id, item]),
+  );
+
+  const items: AccountActivityItem[] = [];
+  let totalPeriodIncomeMinor = 0;
+  let totalPeriodExpenseMinor = 0;
+  let totalPeriodTransfersMinor = 0;
+  let totalPeriodRepaymentsMinor = 0;
+  let totalTransactionCount = 0;
+  let totalTransferCount = 0;
+  let activeAccountCount = 0;
+
+  for (const tx of params.transactions) {
+    if ((tx.currencyCode || normalizedCurrency).trim().toUpperCase() !== normalizedCurrency) {
+      continue;
+    }
+    if (tx.transactionDate < startDate || tx.transactionDate > endDate) continue;
+    totalTransactionCount += 1;
+    if (tx.type === 'income') {
+      totalPeriodIncomeMinor += tx.amountMinor;
+    } else {
+      totalPeriodExpenseMinor += tx.amountMinor;
+    }
+  }
+
+  for (const tr of params.transfers) {
+    if ((tr.currencyCode || normalizedCurrency).trim().toUpperCase() !== normalizedCurrency) {
+      continue;
+    }
+    if (tr.transferDate < startDate || tr.transferDate > endDate) continue;
+    totalTransferCount += 1;
+    if (tr.kind === 'credit_card_repayment') {
+      totalPeriodRepaymentsMinor += tr.amountMinor;
+    } else {
+      totalPeriodTransfersMinor += tr.amountMinor;
+    }
+  }
+
+  for (const acc of scopedAccounts) {
+    if (!acc.isArchived) {
+      activeAccountCount += 1;
+    }
+
+    let periodIncomeMinor = 0;
+    let periodExpenseMinor = 0;
+    let periodTransfersInMinor = 0;
+    let periodTransfersOutMinor = 0;
+    let periodCardRepaymentsInMinor = 0;
+    let periodCardRepaymentsOutMinor = 0;
+    let periodTransactionCount = 0;
+    let periodTransferCount = 0;
+
+    for (const tx of params.transactions) {
+      if (tx.accountId !== acc.id) continue;
+      if ((tx.currencyCode || normalizedCurrency).trim().toUpperCase() !== normalizedCurrency) {
+        continue;
+      }
+      if (tx.transactionDate < startDate || tx.transactionDate > endDate) continue;
+      periodTransactionCount += 1;
+      if (tx.type === 'income') {
+        periodIncomeMinor += tx.amountMinor;
+      } else {
+        periodExpenseMinor += tx.amountMinor;
+      }
+    }
+
+    for (const tr of params.transfers) {
+      if ((tr.currencyCode || normalizedCurrency).trim().toUpperCase() !== normalizedCurrency) {
+        continue;
+      }
+      if (tr.transferDate < startDate || tr.transferDate > endDate) continue;
+      const touchesFrom = tr.fromAccountId === acc.id;
+      const touchesTo = tr.toAccountId === acc.id;
+      if (!touchesFrom && !touchesTo) continue;
+
+      periodTransferCount += 1;
+      if (tr.kind === 'credit_card_repayment') {
+        if (touchesFrom) periodCardRepaymentsOutMinor += tr.amountMinor;
+        if (touchesTo) periodCardRepaymentsInMinor += tr.amountMinor;
+      } else {
+        if (touchesFrom) periodTransfersOutMinor += tr.amountMinor;
+        if (touchesTo) periodTransfersInMinor += tr.amountMinor;
+      }
+    }
+
+    const snapshot = summaryById.get(acc.id);
+    const currentAssetBalanceMinor = snapshot?.assetBalanceMinor ?? 0;
+    const currentDebtMinor = snapshot?.debtMinor ?? 0;
+    const currentCreditSurplusMinor = snapshot?.creditSurplusMinor ?? 0;
+    const isCredit = acc.type === 'credit_card';
+    const reservedInPotsMinor = isCredit
+      ? 0
+      : calculateAccountReservedInPotsMinor(
+          acc.id,
+          params.potOperations,
+          null,
+          normalizedCurrency,
+        );
+    const unreservedAvailableMinor = isCredit
+      ? 0
+      : currentAssetBalanceMinor - reservedInPotsMinor;
+    const overReservedMinor = isCredit
+      ? 0
+      : Math.max(0, reservedInPotsMinor - currentAssetBalanceMinor);
+    const currentBalanceMinor = isCredit
+      ? currentCreditSurplusMinor > 0
+        ? currentCreditSurplusMinor
+        : -currentDebtMinor
+      : currentAssetBalanceMinor;
+
+    const hasSnapshot =
+      currentAssetBalanceMinor !== 0 ||
+      currentDebtMinor !== 0 ||
+      currentCreditSurplusMinor !== 0 ||
+      reservedInPotsMinor !== 0;
+    const hasActivity = periodTransactionCount > 0 || periodTransferCount > 0;
+
+    if (acc.isArchived && !hasSnapshot && !hasActivity) {
+      continue;
+    }
+
+    const periodNetFlowMinor = isCredit
+      ? periodIncomeMinor +
+        periodCardRepaymentsInMinor +
+        periodTransfersInMinor -
+        periodExpenseMinor -
+        periodTransfersOutMinor
+      : periodIncomeMinor -
+        periodExpenseMinor +
+        periodTransfersInMinor -
+        periodTransfersOutMinor -
+        periodCardRepaymentsOutMinor;
+
+    items.push({
+      account: acc,
+      currencyCode: normalizedCurrency,
+      currentBalanceMinor,
+      currentAssetBalanceMinor,
+      currentDebtMinor,
+      currentCreditSurplusMinor,
+      creditLimitMinor: acc.creditLimitMinor ?? null,
+      reservedInPotsMinor,
+      unreservedAvailableMinor,
+      isOverReserved: overReservedMinor > 0,
+      overReservedMinor,
+      periodIncomeMinor,
+      periodExpenseMinor,
+      periodTransfersInMinor,
+      periodTransfersOutMinor,
+      periodCardRepaymentsInMinor,
+      periodCardRepaymentsOutMinor,
+      periodNetFlowMinor,
+      periodTransactionCount,
+      periodTransferCount,
+    });
+  }
+
+  items.sort((a, b) => {
+    if (a.account.isArchived !== b.account.isArchived) {
+      return a.account.isArchived ? 1 : -1;
+    }
+    const aVolume =
+      a.periodIncomeMinor +
+      a.periodExpenseMinor +
+      a.periodTransfersInMinor +
+      a.periodTransfersOutMinor +
+      a.periodCardRepaymentsInMinor +
+      a.periodCardRepaymentsOutMinor;
+    const bVolume =
+      b.periodIncomeMinor +
+      b.periodExpenseMinor +
+      b.periodTransfersInMinor +
+      b.periodTransfersOutMinor +
+      b.periodCardRepaymentsInMinor +
+      b.periodCardRepaymentsOutMinor;
+    if (bVolume !== aVolume) return bVolume - aVolume;
+    return a.account.name.localeCompare(b.account.name);
+  });
+
+  return {
+    currencyCode: normalizedCurrency,
+    startDate,
+    endDate,
+    items,
+    totalPeriodIncomeMinor,
+    totalPeriodExpenseMinor,
+    totalPeriodTransfersMinor,
+    totalPeriodRepaymentsMinor,
+    totalTransactionCount,
+    totalTransferCount,
+    activeAccountCount,
+  };
+}
+
+export function buildSavingsReport(params: {
+  pots: readonly SavingsPot[];
+  potOperations: readonly SavingsPotOperation[];
+  accounts: readonly Account[];
+  transactions: readonly Transaction[];
+  transfers: readonly Transfer[];
+  currencyCode: string;
+  startDate: string;
+  endDate: string;
+}): SavingsReport {
+  const normalizedCurrency =
+    params.currencyCode.trim().toUpperCase() || DEFAULT_CURRENCY_CODE;
+  const { startDate, endDate } = normalizeDateRange(params.startDate, params.endDate);
+
+  const potsSummary = summarizeCurrencyPots({
+    pots: params.pots,
+    potOperations: params.potOperations,
+    accounts: params.accounts,
+    transactions: params.transactions,
+    transfers: params.transfers,
+    currencyCode: normalizedCurrency,
+  });
+
+  let totalAllocatedInPeriodMinor = 0;
+  let totalReleasedInPeriodMinor = 0;
+  let totalMovedInPeriodMinor = 0;
+  let totalExpenseSpendInPeriodMinor = 0;
+  let periodOperationCount = 0;
+
+  for (const op of params.potOperations) {
+    if ((op.currencyCode || normalizedCurrency).trim().toUpperCase() !== normalizedCurrency) {
+      continue;
+    }
+    if (op.operationDate < startDate || op.operationDate > endDate) continue;
+    periodOperationCount += 1;
+    if (op.operationType === 'allocation') {
+      totalAllocatedInPeriodMinor += op.amountMinor;
+    } else if (op.operationType === 'release') {
+      totalReleasedInPeriodMinor += op.amountMinor;
+    } else if (op.operationType === 'pot_transfer') {
+      totalMovedInPeriodMinor += op.amountMinor;
+    } else if (op.operationType === 'expense_spend') {
+      totalExpenseSpendInPeriodMinor += op.amountMinor;
+    }
+  }
+
+  let totalTargetMinor = 0;
+  let totalReservedOnTargetedPotsMinor = 0;
+  let potsWithTargetCount = 0;
+  const items: SavingsPotPeriodItem[] = [];
+
+  for (const summary of potsSummary.pots) {
+    let periodAllocatedMinor = 0;
+    let periodReleasedMinor = 0;
+    let periodMovedInMinor = 0;
+    let periodMovedOutMinor = 0;
+    let periodExpenseSpendMinor = 0;
+    let potPeriodOpCount = 0;
+
+    for (const op of params.potOperations) {
+      if ((op.currencyCode || normalizedCurrency).trim().toUpperCase() !== normalizedCurrency) {
+        continue;
+      }
+      if (op.operationDate < startDate || op.operationDate > endDate) continue;
+
+      if (op.operationType === 'allocation' && op.destinationPotId === summary.pot.id) {
+        periodAllocatedMinor += op.amountMinor;
+        potPeriodOpCount += 1;
+      } else if (op.operationType === 'release' && op.sourcePotId === summary.pot.id) {
+        periodReleasedMinor += op.amountMinor;
+        potPeriodOpCount += 1;
+      } else if (op.operationType === 'expense_spend' && op.sourcePotId === summary.pot.id) {
+        periodExpenseSpendMinor += op.amountMinor;
+        potPeriodOpCount += 1;
+      } else if (op.operationType === 'pot_transfer') {
+        let touched = false;
+        if (op.sourcePotId === summary.pot.id) {
+          periodMovedOutMinor += op.amountMinor;
+          touched = true;
+        }
+        if (op.destinationPotId === summary.pot.id) {
+          periodMovedInMinor += op.amountMinor;
+          touched = true;
+        }
+        if (touched) potPeriodOpCount += 1;
+      }
+    }
+
+    if (summary.pot.isArchived && summary.currentBalanceMinor === 0 && potPeriodOpCount === 0) {
+      continue;
+    }
+
+    if (!summary.pot.isArchived && summary.targetAmountMinor !== null && summary.targetAmountMinor > 0) {
+      totalTargetMinor += summary.targetAmountMinor;
+      totalReservedOnTargetedPotsMinor += summary.currentBalanceMinor;
+      potsWithTargetCount += 1;
+    }
+
+    const periodNetChangeMinor =
+      periodAllocatedMinor +
+      periodMovedInMinor -
+      periodReleasedMinor -
+      periodMovedOutMinor -
+      periodExpenseSpendMinor;
+
+    items.push({
+      summary,
+      periodAllocatedMinor,
+      periodReleasedMinor,
+      periodMovedInMinor,
+      periodMovedOutMinor,
+      periodExpenseSpendMinor,
+      periodNetChangeMinor,
+      periodOperationCount: potPeriodOpCount,
+    });
+  }
+
+  items.sort((a, b) => {
+    if (a.summary.pot.isArchived !== b.summary.pot.isArchived) {
+      return a.summary.pot.isArchived ? 1 : -1;
+    }
+    if (b.summary.currentBalanceMinor !== a.summary.currentBalanceMinor) {
+      return b.summary.currentBalanceMinor - a.summary.currentBalanceMinor;
+    }
+    return a.summary.pot.name.localeCompare(b.summary.pot.name);
+  });
+
+  return {
+    currencyCode: normalizedCurrency,
+    startDate,
+    endDate,
+    potsSummary,
+    items,
+    totalAllocatedInPeriodMinor,
+    totalReleasedInPeriodMinor,
+    totalMovedInPeriodMinor,
+    totalExpenseSpendInPeriodMinor,
+    netSavingsChangeInPeriodMinor:
+      totalAllocatedInPeriodMinor -
+      totalReleasedInPeriodMinor -
+      totalExpenseSpendInPeriodMinor,
+    totalTargetMinor,
+    totalReservedOnTargetedPotsMinor,
+    potsWithTargetCount,
+    periodOperationCount,
+  };
+}
+
+export function buildActiveBudgetsReport(params: {
+  budgets: readonly Budget[];
+  transactions: readonly Transaction[];
+  categories: readonly Category[];
+  currencyCode: string;
+  referenceDate?: string;
+}): ActiveBudgetsReport {
+  const normalizedCurrency =
+    params.currencyCode.trim().toUpperCase() || DEFAULT_CURRENCY_CODE;
+  const referenceDate =
+    params.referenceDate && isValidISODate(params.referenceDate)
+      ? params.referenceDate
+      : getTodayISODate();
+  const refParts = parseISODateParts(referenceDate);
+  const categoryMap = new Map(params.categories.map((c) => [c.id, c]));
+
+  const activeBudgets = params.budgets.filter((b) => {
+    if (b.currencyCode.trim().toUpperCase() !== normalizedCurrency) return false;
+    if (b.period === 'biweekly') return true;
+    if (b.period === 'yearly') return b.year === refParts.year;
+    return b.year === refParts.year && b.month === refParts.month;
+  });
+
+  const items = activeBudgets.map((budget) =>
+    calculateBudgetProgress({
+      budget,
+      transactions: params.transactions,
+      category: budget.categoryId ? categoryMap.get(budget.categoryId) ?? null : null,
+      referenceDate,
+    }),
+  );
+
+  const statusRank: Record<BudgetHealthStatus, number> = {
+    exceeded: 0,
+    warning: 1,
+    healthy: 2,
+  };
+
+  items.sort((a, b) => {
+    const aOverall = a.budget.categoryId === null;
+    const bOverall = b.budget.categoryId === null;
+    if (aOverall !== bOverall) return aOverall ? -1 : 1;
+    if (statusRank[a.status] !== statusRank[b.status]) {
+      return statusRank[a.status] - statusRank[b.status];
+    }
+    if (b.percentageUsed !== a.percentageUsed) {
+      return b.percentageUsed - a.percentageUsed;
+    }
+    return (a.categoryName ?? '').localeCompare(b.categoryName ?? '');
+  });
+
+  let exceededCount = 0;
+  let warningCount = 0;
+  let healthyCount = 0;
+  for (const item of items) {
+    if (item.status === 'exceeded') exceededCount += 1;
+    else if (item.status === 'warning') warningCount += 1;
+    else healthyCount += 1;
+  }
+
+  return {
+    currencyCode: normalizedCurrency,
+    referenceDate,
+    items,
+    activeCount: items.length,
+    exceededCount,
+    warningCount,
+    healthyCount,
+  };
+}
+
+export function buildRecentActivityFeed(params: {
+  transactions: readonly Transaction[];
+  transfers: readonly Transfer[];
+  currencyCode?: string | null;
+  limit?: number;
+}): RecentActivityItem[] {
+  const targetCurrency = params.currencyCode
+    ? params.currencyCode.trim().toUpperCase()
+    : null;
+  const combined: RecentActivityItem[] = [];
+
+  for (const tx of params.transactions) {
+    if (
+      targetCurrency &&
+      (tx.currencyCode || targetCurrency).trim().toUpperCase() !== targetCurrency
+    ) {
+      continue;
+    }
+    combined.push({
+      kind: 'transaction',
+      id: `tx:${tx.id}`,
+      date: tx.transactionDate,
+      createdAt: tx.createdAt,
+      transaction: tx,
+    });
+  }
+
+  for (const tr of params.transfers) {
+    if (
+      targetCurrency &&
+      (tr.currencyCode || targetCurrency).trim().toUpperCase() !== targetCurrency
+    ) {
+      continue;
+    }
+    combined.push({
+      kind: 'transfer',
+      id: `tr:${tr.id}`,
+      date: tr.transferDate,
+      createdAt: tr.createdAt,
+      transfer: tr,
+    });
+  }
+
+  combined.sort((a, b) => {
+    const dateCmp = b.date.localeCompare(a.date);
+    if (dateCmp !== 0) return dateCmp;
+    const createdCmp = b.createdAt.localeCompare(a.createdAt);
+    if (createdCmp !== 0) return createdCmp;
+    return b.id.localeCompare(a.id);
+  });
+
+  if (typeof params.limit === 'number' && params.limit >= 0) {
+    return combined.slice(0, params.limit);
+  }
+  return combined;
+}
+

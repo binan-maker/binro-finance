@@ -129,3 +129,63 @@ WHERE schemaname = 'public'
     'idx_savings_pot_ops_user_source_pot_account'
   )
 ORDER BY indexname;
+
+-- 11. Confirm SECURITY DEFINER functions set explicit search_path and lock down delete_own_account()
+SELECT
+  p.proname AS function_name,
+  p.prosecdef AS is_security_definer,
+  p.proconfig AS function_config,
+  has_function_privilege('anon', p.oid, 'EXECUTE') AS anon_can_execute,
+  has_function_privilege('authenticated', p.oid, 'EXECUTE') AS authenticated_can_execute
+FROM pg_proc p
+JOIN pg_namespace n ON n.oid = p.pronamespace
+WHERE n.nspname = 'public'
+  AND p.proname IN (
+    'delete_own_account',
+    'binro_validate_transfer_row',
+    'binro_validate_savings_pot_row',
+    'binro_validate_savings_pot_operation_row',
+    'binro_validate_transaction_pot_spend_guard'
+  )
+ORDER BY p.proname;
+
+-- 12. Confirm public table grant matrix for anon and authenticated roles
+SELECT
+  table_name,
+  grantee,
+  string_agg(privilege_type, ', ' ORDER BY privilege_type) AS privileges
+FROM information_schema.role_table_grants
+WHERE table_schema = 'public'
+  AND grantee IN ('anon', 'authenticated')
+GROUP BY table_name, grantee
+ORDER BY table_name, grantee;
+
+-- 13. Confirm schema artifacts from migrations 001..010 are present (works even when applied via SQL Editor without CLI history)
+SELECT
+  to_regclass('supabase_migrations.schema_migrations') IS NOT NULL AS has_cli_migration_history_table,
+  to_regclass('public.transactions') IS NOT NULL AS m001_initial_schema,
+  EXISTS (
+    SELECT 1 FROM storage.buckets WHERE id = 'binro-media'
+  ) AS m002_rls_and_storage,
+  to_regclass('public.analytics_events') IS NOT NULL AS m003_analytics_entitlements,
+  EXISTS (
+    SELECT 1 FROM pg_proc p
+    JOIN pg_namespace n ON n.oid = p.pronamespace
+    WHERE n.nspname = 'public' AND p.proname = 'delete_own_account'
+  ) AS m004_account_deletion,
+  to_regclass('public.accounts') IS NOT NULL AS m005_v2_accounts,
+  EXISTS (
+    SELECT 1 FROM pg_constraint
+    WHERE conname = 'chk_accounts_no_credit_card_default'
+      AND conrelid = to_regclass('public.accounts')
+  ) AS m006_v2_accounts_hardening,
+  NOT EXISTS (
+    SELECT 1 FROM public.transactions WHERE account_id IS NULL
+  ) AS m007_all_transactions_have_account_id,
+  to_regclass('public.transfers') IS NOT NULL AS m008_v2_transfers,
+  to_regclass('public.savings_pots') IS NOT NULL AS m009_v2_savings_pots,
+  EXISTS (
+    SELECT 1 FROM information_schema.columns
+    WHERE table_schema = 'public' AND table_name = 'savings_pot_operations' AND column_name = 'transaction_id'
+  ) AS m010_v2_pot_spending;
+

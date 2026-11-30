@@ -1,4 +1,4 @@
-import type { Account, Budget, SavingsPot } from './models';
+import type { Account, Budget, SavingsPot, Transaction, Transfer } from './models';
 
 export type ReportPeriod = 'daily' | 'weekly' | 'monthly' | 'yearly' | 'custom';
 export type ReportPeriodPreset =
@@ -278,4 +278,145 @@ export interface CurrencyPotsSummary {
   archivedPotCount: number;
 }
 
+export interface DashboardAccountItem {
+  account: Account;
+  currencyCode: string;
+  actualBalanceMinor: number;
+  assetBalanceMinor: number;
+  debtMinor: number;
+  creditSurplusMinor: number;
+  creditLimitMinor: number | null;
+  reservedInPotsMinor: number;
+  unreservedAvailableMinor: number;
+  isOverReserved: boolean;
+  overReservedMinor: number;
+}
+
+export interface DashboardFinancialOverview {
+  currencyCode: string;
+  netWorthMinor: number;
+  totalAssetsMinor: number;
+  totalDebtMinor: number;
+  totalCreditSurplusMinor: number;
+  totalReservedMinor: number;
+  totalUnreservedAssetsMinor: number;
+  isOverReserved: boolean;
+  overReservedAccountCount: number;
+  totalOverReservedMinor: number;
+  activeAccountCount: number;
+  archivedAccountCount: number;
+  excludedFromNetWorthCount: number;
+  creditCardCount: number;
+  accounts: DashboardAccountItem[];
+}
+
+export interface ReportPeriodComparison {
+  currencyCode: string;
+  currentStartDate: string;
+  currentEndDate: string;
+  previousStartDate: string;
+  previousEndDate: string;
+  comparisonLabel: string;
+  currentExpensesMinor: number;
+  previousExpensesMinor: number;
+  expenseDiffMinor: number;
+  expensePercentageChange: number | null;
+  expenseDirection: 'up' | 'down' | 'flat';
+  currentIncomeMinor: number;
+  previousIncomeMinor: number;
+  incomeDiffMinor: number;
+  currentNetMinor: number;
+  previousNetMinor: number;
+}
+
+export interface AccountActivityItem {
+  account: Account;
+  currencyCode: string;
+  currentBalanceMinor: number;
+  currentAssetBalanceMinor: number;
+  currentDebtMinor: number;
+  currentCreditSurplusMinor: number;
+  creditLimitMinor: number | null;
+  reservedInPotsMinor: number;
+  unreservedAvailableMinor: number;
+  isOverReserved: boolean;
+  overReservedMinor: number;
+  periodIncomeMinor: number;
+  periodExpenseMinor: number;
+  periodTransfersInMinor: number;
+  periodTransfersOutMinor: number;
+  periodCardRepaymentsInMinor: number;
+  periodCardRepaymentsOutMinor: number;
+  periodNetFlowMinor: number;
+  periodTransactionCount: number;
+  periodTransferCount: number;
+}
+
+export interface AccountActivityReport {
+  currencyCode: string;
+  startDate: string;
+  endDate: string;
+  items: AccountActivityItem[];
+  totalPeriodIncomeMinor: number;
+  totalPeriodExpenseMinor: number;
+  totalPeriodTransfersMinor: number;
+  totalPeriodRepaymentsMinor: number;
+  totalTransactionCount: number;
+  totalTransferCount: number;
+  activeAccountCount: number;
+}
+
+export interface SavingsPotPeriodItem {
+  summary: SavingsPotSummary;
+  periodAllocatedMinor: number;
+  periodReleasedMinor: number;
+  periodMovedInMinor: number;
+  periodMovedOutMinor: number;
+  periodExpenseSpendMinor: number;
+  periodNetChangeMinor: number;
+  periodOperationCount: number;
+}
+
+export interface SavingsReport {
+  currencyCode: string;
+  startDate: string;
+  endDate: string;
+  potsSummary: CurrencyPotsSummary;
+  items: SavingsPotPeriodItem[];
+  totalAllocatedInPeriodMinor: number;
+  totalReleasedInPeriodMinor: number;
+  totalMovedInPeriodMinor: number;
+  totalExpenseSpendInPeriodMinor: number;
+  netSavingsChangeInPeriodMinor: number;
+  totalTargetMinor: number;
+  totalReservedOnTargetedPotsMinor: number;
+  potsWithTargetCount: number;
+  periodOperationCount: number;
+}
+
+export interface ActiveBudgetsReport {
+  currencyCode: string;
+  referenceDate: string;
+  items: BudgetProgress[];
+  activeCount: number;
+  exceededCount: number;
+  warningCount: number;
+  healthyCount: number;
+}
+
+export type RecentActivityItem =
+  | {
+      kind: 'transaction';
+      id: string;
+      date: string;
+      createdAt: string;
+      transaction: Transaction;
+    }
+  | {
+      kind: 'transfer';
+      id: string;
+      date: string;
+      createdAt: string;
+      transfer: Transfer;
+    };
 

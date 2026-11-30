@@ -34,7 +34,10 @@ import {
   loadCachedEntitlement,
   refreshUserEntitlement,
 } from '@/services/entitlements/entitlementService';
-import { clearAllStoredImages } from '@/services/images/localImageStorage';
+import {
+  clearAllStoredImages,
+  deleteStoredImage,
+} from '@/services/images/localImageStorage';
 import {
   checkRemoteAccountExists,
   fetchRemoteProfileRow,
@@ -1057,8 +1060,31 @@ export const useAppStore = create<AppStoreState>((set, get) => {
     },
 
     restoreBackup: async (payload, mode) => {
+      const prevState = get();
+      const previousImagePaths =
+        mode === 'replace'
+          ? [
+              prevState.settings.profileAvatar,
+              ...prevState.categories.map((c) => c.imageUri),
+              ...prevState.paymentMethods.map((pm) => pm.imageUri),
+            ].filter((p): p is string => Boolean(p))
+          : [];
       const materialized = materializeBackupMediaAssets(payload);
       const result = await repositories.backup.restoreFromBackup(materialized, mode);
+      if (mode === 'replace' && previousImagePaths.length > 0) {
+        const nextImagePaths = new Set<string>(
+          [
+            materialized.settings.profileAvatar,
+            ...materialized.categories.map((c) => c.imageUri),
+            ...(materialized.paymentMethods ?? []).map((pm) => pm.imageUri),
+          ].filter((p): p is string => Boolean(p)),
+        );
+        for (const oldPath of previousImagePaths) {
+          if (!nextImagePaths.has(oldPath)) {
+            deleteStoredImage(oldPath);
+          }
+        }
+      }
       await repositories.notifications.create({
         type: 'backup',
         title: 'Backup restored',
