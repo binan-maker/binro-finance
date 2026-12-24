@@ -7,6 +7,7 @@ import { generateUUID } from '@/utils/uuid';
 
 import { mapBudgetRow } from './mappers';
 import { enqueueOutboxChangeIfLinked } from './syncRepository';
+import { runInSerializedTransaction } from './writeLock';
 
 export class SQLiteBudgetRepository implements IBudgetRepository {
   constructor(private readonly getDb: () => Promise<SqlDatabaseAdapter>) {}
@@ -89,7 +90,7 @@ export class SQLiteBudgetRepository implements IBudgetRepository {
     const now = new Date().toISOString();
     let targetId = input.id ?? generateUUID();
 
-    await db.withTransactionAsync(async () => {
+    await runInSerializedTransaction(db, async () => {
       let existing: BudgetRow | null = null;
 
       if (input.id) {
@@ -189,7 +190,7 @@ export class SQLiteBudgetRepository implements IBudgetRepository {
   async delete(id: string): Promise<void> {
     const db = await this.getDb();
     const now = new Date().toISOString();
-    await db.withTransactionAsync(async () => {
+    await runInSerializedTransaction(db, async () => {
       await db.runAsync(
         'UPDATE budgets SET deleted_at = ?, updated_at = ? WHERE id = ?',
         now,

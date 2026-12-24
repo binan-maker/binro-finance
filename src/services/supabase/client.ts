@@ -5,7 +5,7 @@ import { createClient, type SupabaseClient } from '@supabase/supabase-js';
 import * as aesjs from 'aes-js';
 import * as Crypto from 'expo-crypto';
 import * as SecureStore from 'expo-secure-store';
-import { AppState } from 'react-native';
+import { AppState, Platform } from 'react-native';
 
 import { getPublicEnvConfig, isSupabaseConfigured } from './config';
 
@@ -37,6 +37,9 @@ async function getOrCreateAesKeyBytes(): Promise<Uint8Array> {
  */
 export class LargeSecureStore {
   private async encrypt(value: string): Promise<string> {
+    if (Platform.OS === 'web') {
+      return value;
+    }
     const key = await getOrCreateAesKeyBytes();
     const iv = Crypto.getRandomBytes(16);
     const ctr = new aesjs.ModeOfOperation.ctr(key, new aesjs.Counter(iv));
@@ -46,6 +49,9 @@ export class LargeSecureStore {
   }
 
   private async decrypt(stored: string): Promise<string | null> {
+    if (Platform.OS === 'web') {
+      return stored;
+    }
     if (!stored.startsWith(CIPHER_PREFIX)) {
       return null;
     }

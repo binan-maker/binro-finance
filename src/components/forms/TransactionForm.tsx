@@ -23,20 +23,30 @@ import {
 import { getCurrencyConfig, type CurrencyConfig } from '@/constants/currencies';
 import { Radius, Spacing } from '@/constants/theme';
 import { useTheme } from '@/hooks/use-theme';
+import { getExpenseSpendOperationForTransaction } from '@/services/calculations/financialCalculations';
 import { type TransactionDraft, useAppStore } from '@/store/app-store';
 import type {
+  Account,
   Category,
   DateFormatPreference,
   PaymentMethodRecord,
   Tag,
   TransactionType,
 } from '@/types/models';
+import {
+  ACCOUNT_TYPE_LABELS,
+  getEligiblePotsForExpense,
+  isAccountEligibleForTransaction,
+  resolvePreferredAccountForTransaction,
+} from '@/utils/accountSelection';
 import { getTodayISODate, isValidISODate } from '@/utils/date';
-import { formatMinorToMajorInput, parseMajorToMinor } from '@/utils/money';
+import { formatMinorToMajorInput, formatMoney, parseMajorToMinor } from '@/utils/money';
 import { validateTransactionInput } from '@/utils/validation';
 
+import { AccountPickerModal } from './AccountPickerModal';
 import { CategoryPickerModal } from './CategoryPickerModal';
 import { DatePickerField } from './DatePickerField';
+import { PotPickerModal } from './PotPickerModal';
 import { TagSelectionModal } from './TagSelectionModal';
 
 export interface TransactionFormValues {
@@ -44,6 +54,8 @@ export interface TransactionFormValues {
   title: string;
   amountMinor: number;
   currencyCode: string;
+  accountId: string;
+  savingsPotId: string | null;
   categoryId: string;
   categoryNameSnapshot: string;
   paymentMethodId: string | null;
@@ -57,6 +69,8 @@ interface TransactionFormProps {
   transactionId?: string;
   defaultCurrencyCode: string;
   dateFormat: DateFormatPreference;
+  accounts: readonly Account[];
+  lastUsedAccountByTypeCurrency?: Readonly<Record<string, string>>;
   categories: readonly Category[];
   tags: readonly Tag[];
   paymentMethods: readonly PaymentMethodRecord[];
@@ -67,6 +81,8 @@ interface TransactionFormProps {
     title?: string;
     amountMinor?: number;
     currencyCode?: string;
+    accountId?: string | null;
+    savingsPotId?: string | null;
     categoryId?: string | null;
     paymentMethodId?: string | null;
     paymentMethod?: string;
@@ -84,6 +100,8 @@ export function TransactionForm({
   transactionId,
   defaultCurrencyCode,
   dateFormat,
+  accounts,
+  lastUsedAccountByTypeCurrency,
   categories,
   tags,
   paymentMethods,
@@ -102,6 +120,9 @@ export function TransactionForm({
   const transactionDraft = useAppStore((s) => s.transactionDraft);
   const setTransactionDraft = useAppStore((s) => s.setTransactionDraft);
   const patchTransactionDraft = useAppStore((s) => s.patchTransactionDraft);
+  const setAccountDraftCurrency = useAppStore((s) => s.setAccountDraftCurrency);
+  const savingsPots = useAppStore((s) => s.savingsPots);
+  const savingsPotOperations = useAppStore((s) => s.savingsPotOperations);
 
   const activeDraft =
     transactionDraft &&
@@ -114,12 +135,32 @@ export function TransactionForm({
 
   const initialCurrencyCode =
     activeDraft?.currencyCode ?? initialValues?.currencyCode ?? defaultCurrencyCode;
+  const allowArchivedAccountId = isEditing ? (initialValues?.accountId ?? null) : null;
+  const initialType: TransactionType =
+    activeDraft?.type ?? initialValues?.type ?? 'expense';
 
   const [step, setStep] = useState<1 | 2>(activeDraft?.step ?? 1);
-  const [type, setType] = useState<TransactionType>(
-    activeDraft?.type ?? initialValues?.type ?? 'expense',
-  );
+  const [type, setType] = useState<TransactionType>(initialType);
   const [currencyCode, setCurrencyCode] = useState(initialCurrencyCode);
+  const [accountId, setAccountId] = useState<string | null>(() => {
+    if (activeDraft) {
+      return activeDraft.accountId;
+    }
+    if (isEditing && initialValues?.accountId) {
+      return initialValues.accountId;
+    }
+    return (
+      resolvePreferredAccountForTransaction({
+        accounts,
+        type: initialType,
+        currencyCode: initialCurrencyCode,
+        currentAccountId: initialValues?.accountId ?? null,
+        lastUsedAccountByTypeCurrency,
+        allowArchivedAccountId,
+        preferLastUsedFirst: true,
+      })?.id ?? null
+    );
+  });
   const [amountText, setAmountText] = useState(
     activeDraft?.amountText ??
       (initialValues?.amountMinor
@@ -154,17 +195,24 @@ export function TransactionForm({
         ? initialValues.transactionDate
         : getTodayISODate()),
   );
+  const [savingsPotId, setSavingsPotId] = useState<string | null>(
+    activeDraft ? activeDraft.savingsPotId : (initialValues?.savingsPotId ?? null),
+  );
   const [note, setNote] = useState(activeDraft?.note ?? initialValues?.note ?? '');
 
   const [stepError, setStepError] = useState<string | null>(null);
   const [submitting, setSubmitting] = useState(false);
 
+  const [accountModalVisible, setAccountModalVisible] = useState(false);
+  const [potModalVisible, setPotModalVisible] = useState(false);
   const [categoryModalVisible, setCategoryModalVisible] = useState(false);
   const [tagModalVisible, setTagModalVisible] = useState(false);
 
   // Reflect draft mutations from dedicated full-screen pickers (/currency & /payment-methods/select)
   const effectiveCurrencyCode =
     !isEditing && activeDraft?.currencyCode ? activeDraft.currencyCode : currencyCode;
+  const requestedAccountId = activeDraft ? activeDraft.accountId : accountId;
+  const requestedSavingsPotId = activeDraft ? activeDraft.savingsPotId : savingsPotId;
   const effectivePaymentMethodId = activeDraft
     ? activeDraft.paymentMethodId
     : paymentMethodId;
@@ -235,6 +283,125 @@ export function TransactionForm({
     [paymentMethods, effectivePaymentMethodId, effectivePaymentMethodName],
   );
 
+  const effectiveAccount = useMemo(
+    () =>
+      resolvePreferredAccountForTransaction({
+        accounts,
+        type,
+        currencyCode: effectiveCurrencyCode,
+        currentAccountId: requestedAccountId,
+        lastUsedAccountByTypeCurrency,
+        allowArchivedAccountId,
+      }),
+    [
+      accounts,
+      type,
+      effectiveCurrencyCode,
+      requestedAccountId,
+      lastUsedAccountByTypeCurrency,
+      allowArchivedAccountId,
+    ],
+  );
+
+  const activeEditPotOp = useMemo(
+    () =>
+      isEditing && transactionId
+        ? getExpenseSpendOperationForTransaction(transactionId, savingsPotOperations)
+        : null,
+    [isEditing, transactionId, savingsPotOperations],
+  );
+
+  const allowArchivedPotId =
+    isEditing &&
+    initialValues?.savingsPotId &&
+    effectiveAccount?.id === initialValues?.accountId
+      ? initialValues.savingsPotId
+      : null;
+
+  const eligiblePots = useMemo(
+    () =>
+      getEligiblePotsForExpense({
+        pots: savingsPots,
+        potOperations: savingsPotOperations,
+        account: effectiveAccount,
+        currencyCode: currency.code,
+        type,
+        allowArchivedPotId,
+        excludeOperationId: activeEditPotOp?.id ?? null,
+      }),
+    [
+      savingsPots,
+      savingsPotOperations,
+      effectiveAccount,
+      currency.code,
+      type,
+      allowArchivedPotId,
+      activeEditPotOp?.id,
+    ],
+  );
+
+  const selectedPotItem = useMemo(
+    () =>
+      requestedSavingsPotId
+        ? (eligiblePots.find((item) => item.pot.id === requestedSavingsPotId) ?? null)
+        : null,
+    [requestedSavingsPotId, eligiblePots],
+  );
+
+  const requestedPotRecord = useMemo(
+    () =>
+      requestedSavingsPotId
+        ? (savingsPots.find((p) => p.id === requestedSavingsPotId) ?? null)
+        : null,
+    [requestedSavingsPotId, savingsPots],
+  );
+
+  const canPayFromPot =
+    type === 'expense' &&
+    Boolean(effectiveAccount) &&
+    effectiveAccount?.type !== 'credit_card';
+
+  const invalidPotReason = useMemo(() => {
+    if (type !== 'expense' || !requestedSavingsPotId) {
+      return null;
+    }
+    const potName = requestedPotRecord?.name ?? 'Selected pot';
+    if (!effectiveAccount) {
+      return `"${potName}" requires a valid non-card account. Choose an account or remove the pot selection.`;
+    }
+    if (effectiveAccount.type === 'credit_card') {
+      return `"${potName}" cannot be used with a credit card account. Choose a non-card account or remove the pot selection.`;
+    }
+    if (!requestedPotRecord) {
+      return 'Selected savings pot is no longer available. Choose another pot or remove the pot selection.';
+    }
+    if (requestedPotRecord.currencyCode.trim().toUpperCase() !== currency.code.trim().toUpperCase()) {
+      return `"${potName}" is in ${requestedPotRecord.currencyCode} and does not match ${currency.code}. Choose another pot or remove the pot selection.`;
+    }
+    if (requestedPotRecord.isArchived && allowArchivedPotId !== requestedPotRecord.id) {
+      return `"${potName}" is archived and cannot fund an expense on ${effectiveAccount.name}. Choose another pot or remove the pot selection.`;
+    }
+    if (!selectedPotItem) {
+      return `"${potName}" has no reserved balance on ${effectiveAccount.name}. Choose another pot or remove the pot selection.`;
+    }
+    return null;
+  }, [
+    type,
+    requestedSavingsPotId,
+    requestedPotRecord,
+    effectiveAccount,
+    currency.code,
+    allowArchivedPotId,
+    selectedPotItem,
+  ]);
+
+  const effectiveSavingsPotId = canPayFromPot ? (selectedPotItem?.pot.id ?? null) : null;
+
+  const parsedStepTwoMinor = useMemo(
+    () => parseMajorToMinor(amountText, effectiveCurrencyCode, currencies),
+    [amountText, effectiveCurrencyCode, currencies],
+  );
+
   const buildDraftSnapshot = (
     overrides?: Partial<TransactionDraft>,
   ): TransactionDraft => ({
@@ -244,6 +411,8 @@ export function TransactionForm({
     type,
     amountText,
     currencyCode: effectiveCurrencyCode,
+    accountId: effectiveAccount?.id ?? requestedAccountId ?? null,
+    savingsPotId: type === 'expense' ? requestedSavingsPotId : null,
     title,
     categoryId: effectiveCategory?.id ?? categoryId,
     tagIds: selectedTagIds,
@@ -275,6 +444,12 @@ export function TransactionForm({
     router.push('/payment-methods/select');
   };
 
+  const openAccountsPage = () => {
+    setAccountDraftCurrency(effectiveCurrencyCode);
+    setTransactionDraft(buildDraftSnapshot());
+    router.push('/accounts');
+  };
+
   const handleTypeChange = (nextType: TransactionType) => {
     setType(nextType);
     const firstForType = categories.find(
@@ -282,8 +457,26 @@ export function TransactionForm({
     );
     const nextCatId = firstForType?.id ?? null;
     setCategoryId(nextCatId);
+    const nextPreferredAccount = resolvePreferredAccountForTransaction({
+      accounts,
+      type: nextType,
+      currencyCode: effectiveCurrencyCode,
+      currentAccountId: effectiveAccount?.id ?? requestedAccountId ?? null,
+      lastUsedAccountByTypeCurrency,
+      allowArchivedAccountId,
+      preferLastUsedFirst: true,
+    });
+    const nextAccountId = nextPreferredAccount?.id ?? null;
+    setAccountId(nextAccountId);
+    const nextPotId = nextType === 'expense' ? requestedSavingsPotId : null;
+    setSavingsPotId(nextPotId);
     setStepError(null);
-    syncDraftPatch({ type: nextType, categoryId: nextCatId });
+    syncDraftPatch({
+      type: nextType,
+      categoryId: nextCatId,
+      accountId: nextAccountId,
+      savingsPotId: nextPotId,
+    });
   };
 
   const handleToggleTag = (tagId: string) => {
@@ -326,6 +519,8 @@ export function TransactionForm({
       title,
       rawAmount: amountText,
       currencyCode: effectiveCurrencyCode,
+      accountId: effectiveAccount?.id ?? null,
+      requireAccount: true,
       categoryId: effectiveCategory?.id ?? null,
       transactionDate,
       paymentMethod: effectivePaymentMethodName,
@@ -337,9 +532,51 @@ export function TransactionForm({
       return;
     }
 
+    if (
+      !effectiveAccount ||
+      !isAccountEligibleForTransaction(effectiveAccount, {
+        type,
+        currencyCode: currency.code,
+        allowArchivedAccountId,
+      })
+    ) {
+      setStepError(`Please select an eligible ${currency.code} account.`);
+      return;
+    }
+
     if (!effectiveCategory) {
       setStepError('Please select a category.');
       return;
+    }
+
+    if (invalidPotReason) {
+      setStepError(invalidPotReason);
+      return;
+    }
+
+    if (canPayFromPot && selectedPotItem) {
+      if (selectedPotItem.pot.isArchived) {
+        const isSameHistoricalArchivedSpend =
+          isEditing &&
+          initialValues?.savingsPotId === selectedPotItem.pot.id &&
+          effectiveAccount.id === initialValues?.accountId &&
+          validation.value.amountMinor <= (initialValues?.amountMinor ?? 0);
+        if (!isSameHistoricalArchivedSpend) {
+          setStepError('Archived savings pots cannot fund new or increased expenses.');
+          return;
+        }
+      }
+      if (validation.value.amountMinor > selectedPotItem.availableOnAccountMinor) {
+        const availableFormatted = formatMoney(
+          selectedPotItem.availableOnAccountMinor,
+          currency.code,
+          { catalog: currencies },
+        );
+        setStepError(
+          `Insufficient reserved balance in "${selectedPotItem.pot.name}" on ${effectiveAccount.name} (${availableFormatted} available).`,
+        );
+        return;
+      }
     }
 
     submittingRef.current = true;
@@ -350,6 +587,8 @@ export function TransactionForm({
         title: validation.value.title,
         amountMinor: validation.value.amountMinor,
         currencyCode: currency.code,
+        accountId: effectiveAccount.id,
+        savingsPotId: effectiveSavingsPotId,
         categoryId: effectiveCategory.id,
         categoryNameSnapshot: effectiveCategory.name,
         paymentMethodId: effectivePaymentMethodId,
@@ -641,6 +880,191 @@ export function TransactionForm({
                 </Pressable>
               </View>
 
+              {/* Account selector */}
+              <View style={styles.selectorField}>
+                <Text style={[styles.fieldLabel, { color: theme.text }]}>Account</Text>
+                <Pressable
+                  onPress={() => setAccountModalVisible(true)}
+                  accessibilityRole="button"
+                  accessibilityLabel="Select Account"
+                  style={[
+                    styles.selectorButton,
+                    {
+                      backgroundColor: theme.surface,
+                      borderColor: !effectiveAccount ? theme.danger : theme.border,
+                    },
+                  ]}>
+                  {effectiveAccount ? (
+                    <View style={styles.selectorLeft}>
+                      <CategoryIcon
+                        icon={effectiveAccount.icon}
+                        color={effectiveAccount.color}
+                        size={28}
+                      />
+                      <View style={styles.accountTextWrap}>
+                        <Text
+                          style={[styles.selectorValue, { color: theme.text }]}
+                          numberOfLines={1}>
+                          {effectiveAccount.name}
+                        </Text>
+                        <Text style={[styles.accountTypeSub, { color: theme.textMuted }]}>
+                          {ACCOUNT_TYPE_LABELS[effectiveAccount.type]}
+                          {effectiveAccount.isArchived ? ' · Archived' : ''}
+                        </Text>
+                      </View>
+                    </View>
+                  ) : (
+                    <Text style={[styles.selectorPlaceholder, { color: theme.danger }]}>
+                      Select eligible {currency.code} account
+                    </Text>
+                  )}
+                  <Ionicons name="chevron-down" size={18} color={theme.textMuted} />
+                </Pressable>
+                {!effectiveAccount ? (
+                  <Pressable onPress={openAccountsPage} hitSlop={4}>
+                    <Text style={[styles.accountHelperLink, { color: theme.primary }]}>
+                      No eligible {currency.code} account found. Tap to create one.
+                    </Text>
+                  </Pressable>
+                ) : null}
+              </View>
+
+              {/* Optional Savings Pot funding selector for non-card expenses (also surfaced on invalid selection) */}
+              {type === 'expense' && (canPayFromPot || Boolean(requestedSavingsPotId)) ? (
+                <View style={styles.selectorField}>
+                  <Text style={[styles.fieldLabel, { color: theme.text }]}>
+                    Pay from Savings Pot (Optional)
+                  </Text>
+                  <Pressable
+                    onPress={() => setPotModalVisible(true)}
+                    disabled={!canPayFromPot || (eligiblePots.length === 0 && !selectedPotItem)}
+                    accessibilityRole="button"
+                    accessibilityLabel="Select Savings Pot"
+                    style={[
+                      styles.selectorButton,
+                      {
+                        backgroundColor: theme.surface,
+                        borderColor:
+                          invalidPotReason ||
+                          (selectedPotItem &&
+                            parsedStepTwoMinor !== null &&
+                            parsedStepTwoMinor > selectedPotItem.availableOnAccountMinor)
+                            ? theme.danger
+                            : theme.border,
+                        opacity:
+                          !canPayFromPot || (eligiblePots.length === 0 && !selectedPotItem)
+                            ? 0.65
+                            : 1,
+                      },
+                    ]}>
+                    {selectedPotItem && effectiveAccount ? (
+                      <View style={styles.selectorLeft}>
+                        <CategoryIcon
+                          icon={selectedPotItem.pot.icon}
+                          color={selectedPotItem.pot.color}
+                          size={28}
+                        />
+                        <View style={styles.accountTextWrap}>
+                          <Text
+                            style={[styles.selectorValue, { color: theme.text }]}
+                            numberOfLines={1}>
+                            {selectedPotItem.pot.name}
+                            {selectedPotItem.pot.isArchived ? ' (Archived)' : ''}
+                          </Text>
+                          <Text style={[styles.accountTypeSub, { color: theme.textMuted }]}>
+                            {formatMoney(
+                              selectedPotItem.availableOnAccountMinor,
+                              currency.code,
+                              { catalog: currencies },
+                            )}{' '}
+                            available on {effectiveAccount.name}
+                          </Text>
+                        </View>
+                      </View>
+                    ) : invalidPotReason && requestedPotRecord ? (
+                      <View style={styles.selectorLeft}>
+                        <CategoryIcon
+                          icon={requestedPotRecord.icon}
+                          color={theme.danger}
+                          size={28}
+                        />
+                        <View style={styles.accountTextWrap}>
+                          <Text
+                            style={[styles.selectorValue, { color: theme.danger }]}
+                            numberOfLines={1}>
+                            {requestedPotRecord.name} (Invalid for account)
+                          </Text>
+                          <Text style={[styles.accountTypeSub, { color: theme.danger }]}>
+                            Choose another pot or remove pot selection
+                          </Text>
+                        </View>
+                      </View>
+                    ) : (
+                      <Text
+                        style={[styles.selectorPlaceholder, { color: theme.textSecondary }]}>
+                        None (Unreserved Balance)
+                      </Text>
+                    )}
+                    <Ionicons name="chevron-down" size={18} color={theme.textMuted} />
+                  </Pressable>
+                  {invalidPotReason ? (
+                    <View
+                      style={[
+                        styles.invalidPotBox,
+                        {
+                          backgroundColor: theme.dangerSoft,
+                          borderColor: theme.danger,
+                        },
+                      ]}>
+                      <Text style={[styles.invalidPotText, { color: theme.danger }]}>
+                        {invalidPotReason}
+                      </Text>
+                      <View style={styles.invalidPotActions}>
+                        {canPayFromPot && eligiblePots.length > 0 ? (
+                          <Pressable
+                            onPress={() => setPotModalVisible(true)}
+                            accessibilityRole="button"
+                            style={[
+                              styles.invalidPotBtn,
+                              { backgroundColor: theme.surface, borderColor: theme.border },
+                            ]}>
+                            <Text style={[styles.invalidPotBtnText, { color: theme.primary }]}>
+                              Choose Another Pot
+                            </Text>
+                          </Pressable>
+                        ) : null}
+                        <Pressable
+                          onPress={() => {
+                            setSavingsPotId(null);
+                            syncDraftPatch({ savingsPotId: null });
+                            if (stepError) setStepError(null);
+                          }}
+                          accessibilityRole="button"
+                          style={[
+                            styles.invalidPotBtn,
+                            { backgroundColor: theme.surface, borderColor: theme.danger },
+                          ]}>
+                          <Text style={[styles.invalidPotBtnText, { color: theme.danger }]}>
+                            Remove Pot
+                          </Text>
+                        </Pressable>
+                      </View>
+                    </View>
+                  ) : eligiblePots.length === 0 && effectiveAccount ? (
+                    <Text style={[styles.accountTypeSub, { color: theme.textMuted }]}>
+                      No savings pots currently hold funds on {effectiveAccount.name}.
+                    </Text>
+                  ) : selectedPotItem &&
+                    effectiveAccount &&
+                    parsedStepTwoMinor !== null &&
+                    parsedStepTwoMinor > selectedPotItem.availableOnAccountMinor ? (
+                    <Text style={[styles.accountHelperLink, { color: theme.danger }]}>
+                      Amount exceeds reserved pot balance on {effectiveAccount.name}.
+                    </Text>
+                  ) : null}
+                </View>
+              ) : null}
+
               {/* Payment method selector */}
               <View style={styles.selectorField}>
                 <Text style={[styles.fieldLabel, { color: theme.text }]}>
@@ -717,6 +1141,37 @@ export function TransactionForm({
           </View>
         </View>
       )}
+
+      <AccountPickerModal
+        visible={accountModalVisible}
+        type={type}
+        currencyCode={currency.code}
+        accounts={accounts}
+        selectedId={effectiveAccount?.id ?? null}
+        allowArchivedAccountId={allowArchivedAccountId}
+        onSelect={(acc) => {
+          setAccountId(acc.id);
+          syncDraftPatch({ accountId: acc.id });
+          if (stepError) setStepError(null);
+        }}
+        onCreateAccountPress={openAccountsPage}
+        onClose={() => setAccountModalVisible(false)}
+      />
+
+      <PotPickerModal
+        visible={potModalVisible}
+        accountName={effectiveAccount?.name}
+        currencyCode={currency.code}
+        eligiblePots={eligiblePots}
+        currencies={currencies}
+        selectedPotId={effectiveSavingsPotId}
+        onSelect={(potId) => {
+          setSavingsPotId(potId);
+          syncDraftPatch({ savingsPotId: potId });
+          if (stepError) setStepError(null);
+        }}
+        onClose={() => setPotModalVisible(false)}
+      />
 
       <CategoryPickerModal
         visible={categoryModalVisible}
@@ -864,6 +1319,45 @@ const styles = StyleSheet.create({
   selectorValue: {
     fontSize: 15,
     fontWeight: '500',
+  },
+  accountTextWrap: {
+    flex: 1,
+    gap: 1,
+  },
+  accountTypeSub: {
+    fontSize: 12,
+    fontWeight: '500',
+  },
+  accountHelperLink: {
+    fontSize: 12,
+    fontWeight: '600',
+    paddingTop: 2,
+  },
+  invalidPotBox: {
+    borderRadius: Radius.md,
+    borderWidth: 1,
+    padding: Spacing.two + 2,
+    gap: Spacing.two,
+  },
+  invalidPotText: {
+    fontSize: 12,
+    fontWeight: '600',
+    lineHeight: 17,
+  },
+  invalidPotActions: {
+    flexDirection: 'row',
+    flexWrap: 'wrap',
+    gap: Spacing.two,
+  },
+  invalidPotBtn: {
+    borderRadius: Radius.sm,
+    borderWidth: 1,
+    paddingHorizontal: Spacing.two + 2,
+    paddingVertical: Spacing.one + 2,
+  },
+  invalidPotBtnText: {
+    fontSize: 12,
+    fontWeight: '700',
   },
   selectorPlaceholder: {
     fontSize: 15,

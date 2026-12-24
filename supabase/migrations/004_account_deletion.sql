@@ -27,7 +27,16 @@ BEGIN
   SET user_id = NULL
   WHERE user_id = v_uid;
 
-  -- Deleting the auth.users row cascades all user-owned tables via ON DELETE CASCADE
+  -- Delete dependent rows in strict child-before-parent order so non-deferrable FKs
+  -- (such as transactions -> accounts ON DELETE RESTRICT) never fail regardless of trigger OID order.
+  DELETE FROM public.transaction_tags WHERE user_id = v_uid;
+  DELETE FROM public.budgets WHERE user_id = v_uid;
+  DELETE FROM public.transactions WHERE user_id = v_uid;
+  IF to_regclass('public.accounts') IS NOT NULL THEN
+    EXECUTE 'DELETE FROM public.accounts WHERE user_id = $1' USING v_uid;
+  END IF;
+
+  -- Deleting the auth.users row cascades remaining user-owned tables and removes credentials
   DELETE FROM auth.users
   WHERE id = v_uid;
 END;

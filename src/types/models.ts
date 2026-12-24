@@ -34,6 +34,10 @@ export type SyncStatus =
 export type SyncEntityType =
   | 'profile'
   | 'settings'
+  | 'account'
+  | 'savings_pot'
+  | 'transfer'
+  | 'savings_pot_operation'
   | 'category'
   | 'payment_method'
   | 'tag'
@@ -42,6 +46,79 @@ export type SyncEntityType =
   | 'budget';
 
 export type SyncOperationType = 'upsert' | 'delete';
+
+export type AccountType = 'cash' | 'bank' | 'wallet' | 'credit_card';
+
+export interface Account {
+  id: string;
+  name: string;
+  type: AccountType;
+  isSavingsAccount: boolean;
+  currencyCode: string;
+  openingBalanceMinor: number;
+  openingDebtMinor: number;
+  creditLimitMinor: number | null;
+  icon: string;
+  color: string;
+  includeInNetWorth: boolean;
+  isDefault: boolean;
+  isArchived: boolean;
+  sortOrder: number;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export type TransferKind = 'transfer' | 'credit_card_repayment';
+
+export interface Transfer {
+  id: string;
+  kind: TransferKind;
+  fromAccountId: string;
+  toAccountId: string;
+  amountMinor: number;
+  currencyCode: string;
+  transferDate: string; // YYYY-MM-DD
+  note: string | null;
+  createdAt: string; // ISO-8601 UTC timestamp
+  updatedAt: string; // ISO-8601 UTC timestamp
+}
+
+export type SavingsPotOperationType =
+  | 'allocation'
+  | 'release'
+  | 'pot_transfer'
+  | 'expense_spend';
+
+export interface SavingsPot {
+  id: string;
+  name: string;
+  description: string | null;
+  icon: string;
+  color: string;
+  currencyCode: string;
+  targetAmountMinor: number | null;
+  targetDate: string | null; // YYYY-MM-DD
+  linkedAccountId: string | null;
+  sortOrder: number;
+  isArchived: boolean;
+  createdAt: string; // ISO-8601 UTC timestamp
+  updatedAt: string; // ISO-8601 UTC timestamp
+}
+
+export interface SavingsPotOperation {
+  id: string;
+  operationType: SavingsPotOperationType;
+  sourcePotId: string | null;
+  destinationPotId: string | null;
+  sourceAccountId: string;
+  transactionId?: string | null;
+  amountMinor: number;
+  currencyCode: string;
+  operationDate: string; // YYYY-MM-DD
+  note: string | null;
+  createdAt: string; // ISO-8601 UTC timestamp
+  updatedAt: string; // ISO-8601 UTC timestamp
+}
 
 export type EntitlementTier = 'free' | 'pro';
 
@@ -82,6 +159,8 @@ export interface Transaction {
   title: string;
   amountMinor: number;
   currencyCode: string; // ISO 4217 code stored per transaction
+  accountId?: string | null; // optional on V1 legacy DTOs/tests, populated on DB rows post-V6
+  savingsPotId?: string | null; // populated when funded by an active Stage 5 'expense_spend' pot operation
   categoryId: string | null;
   categoryNameSnapshot: string;
   paymentMethodId: string | null;

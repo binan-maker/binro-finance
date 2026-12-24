@@ -1,6 +1,7 @@
 import * as DocumentPicker from 'expo-document-picker';
 import { File, Paths } from 'expo-file-system';
 import * as Sharing from 'expo-sharing';
+import { Platform } from 'react-native';
 
 import type { CurrencyConfig } from '@/constants/currencies';
 import { repositories } from '@/database/repositories';
@@ -27,6 +28,19 @@ async function writeAndShareTextFile(params: {
   mimeType: string;
   dialogTitle: string;
 }): Promise<{ fileUri: string; shared: boolean }> {
+  if (Platform.OS === 'web' && typeof document !== 'undefined') {
+    const blob = new Blob([params.content], { type: params.mimeType });
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement('a');
+    link.href = url;
+    link.download = params.filename;
+    document.body.appendChild(link);
+    link.click();
+    document.body.removeChild(link);
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+    return { fileUri: params.filename, shared: true };
+  }
+
   const file = new File(Paths.cache, params.filename);
   file.create({ overwrite: true });
   await file.write(params.content);
@@ -176,8 +190,18 @@ export async function pickAndValidateJsonBackupFile(): Promise<{
 
   const asset = result.assets[0];
   try {
-    const file = new File(asset.uri);
-    const text = await file.text();
+    let text: string;
+    if (Platform.OS === 'web') {
+      if (asset.file && typeof asset.file.text === 'function') {
+        text = await asset.file.text();
+      } else {
+        const response = await fetch(asset.uri);
+        text = await response.text();
+      }
+    } else {
+      const file = new File(asset.uri);
+      text = await file.text();
+    }
     const parsed = parseAndValidateBackupJson(text);
     if (!parsed.valid || !parsed.payload) {
       return {

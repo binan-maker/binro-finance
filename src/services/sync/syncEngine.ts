@@ -6,14 +6,17 @@ import { clearAllStoredImages } from '@/services/images/localImageStorage';
 import { getSupabaseClient } from '@/services/supabase/client';
 import type { SyncOutboxRow } from '@/types/database';
 import type {
+  AccountType,
   BudgetPeriod,
   CategoryType,
   DateFormatPreference,
   GenderOption,
+  SavingsPotOperationType,
   SyncEntityType,
   SyncStateSnapshot,
   ThemePreference,
   TransactionType,
+  TransferKind,
 } from '@/types/models';
 import {
   normalizeDateOfBirthValue,
@@ -51,20 +54,36 @@ export interface SyncRunResult {
   error?: string;
 }
 
-const ENTITY_PUSH_ORDER: readonly SyncEntityType[] = [
+export const ENTITY_PUSH_ORDER: readonly SyncEntityType[] = [
   'profile',
   'settings',
+  'account',
+  'savings_pot',
   'category',
   'payment_method',
   'tag',
   'budget',
   'transaction',
+  'transfer',
+  'savings_pot_operation',
   'transaction_tag',
 ];
 
 function computeNextRetryIso(retryCount: number): string {
   const delayMs = Math.min(BASE_BACKOFF_MS * Math.pow(2, retryCount), MAX_BACKOFF_MS);
   return new Date(Date.now() + delayMs).toISOString();
+}
+
+function isDefaultAccountUniqueConflictError(
+  error: { code?: string; message?: string } | null | undefined,
+): boolean {
+  if (!error) return false;
+  const msg = (error.message ?? '').toLowerCase();
+  return (
+    error.code === '23505' ||
+    msg.includes('idx_accounts_user_unique_default_currency') ||
+    msg.includes('unique_default_currency')
+  );
 }
 
 let inFlightSyncPromise: Promise<SyncRunResult> | null = null;
@@ -269,6 +288,145 @@ async function pushOutboxForUser(userId: string): Promise<number> {
             { onConflict: 'user_id' },
           );
           if (error) throw new Error(error.message);
+        } else if (entityType === 'account') {
+          const rows = group
+            .map((item) => snapshot.accountsById.get(item.entity_id))
+            .filter((acc): acc is NonNullable<typeof acc> => Boolean(acc))
+            .map((acc) => ({
+              user_id: userId,
+              id: acc.id,
+              name: acc.name,
+              type: acc.type,
+              is_savings_account: acc.type === 'credit_card' ? false : acc.isSavingsAccount,
+              currency_code: acc.currencyCode,
+              opening_balance_minor: acc.type === 'credit_card' ? 0 : acc.openingBalanceMinor,
+              opening_debt_minor: acc.type === 'credit_card' ? acc.openingDebtMinor : 0,
+              credit_limit_minor: acc.type === 'credit_card' ? acc.creditLimitMinor : null,
+              icon: acc.icon,
+              color: acc.color,
+              include_in_net_worth: acc.includeInNetWorth,
+              is_default: acc.type === 'credit_card' ? false : acc.isDefault,
+              is_archived: acc.isArchived,
+              sort_order: acc.sortOrder,
+              deleted_at: acc.deletedAt,
+              created_at: acc.createdAt,
+              updated_at: acc.updatedAt,
+            }));
+          // Push non-default / tombstoned accounts before defaults so partial unique index never collides
+          const nonDefaults = rows.filter((r) => !r.is_default || r.deleted_at !== null);
+          const defaults = rows.filter((r) => r.is_default && r.deleted_at === null);
+          if (nonDefaults.length > 0) {
+            const { error } = await supabase
+              .from('accounts')
+              .upsert(nonDefaults, { onConflict: 'user_id,id' });
+            if (error) throw new Error(error.message);
+          }
+          if (defaults.length > 0) {
+            const { error } = await supabase
+              .from('accounts')
+              .upsert(defaults, { onConflict: 'user_id,id' });
+            if (error) {
+              if (!isDefaultAccountUniqueConflictError(error)) {
+                throw new Error(error.message);
+              }
+              // Reconcile conflicting remote default(s) across devices so push/pull never deadlocks
+              const { data: remoteDefaultRows, error: remoteFetchErr } = await supabase
+                .from('accounts')
+                .select('*')
+                .eq('user_id', userId)
+                .eq('is_default', true);
+              if (remoteFetchErr) throw new Error(remoteFetchErr.message);
+
+              const activeRemoteDefaults = ((remoteDefaultRows ?? []) as RemoteAccountRow[]).filter(
+                (r) => !r.deleted_at,
+              );
+
+              for (const localDef of defaults) {
+                const cur = localDef.currency_code.trim().toUpperCase();
+                const remoteConflict = activeRemoteDefaults.find(
+                  (r) =>
+                    r.currency_code.trim().toUpperCase() === cur &&
+                    r.id !== localDef.id,
+                );
+
+                if (!remoteConflict) {
+                  const { error: singleErr } = await supabase
+                    .from('accounts')
+                    .upsert([localDef], { onConflict: 'user_id,id' });
+                  if (singleErr) throw new Error(singleErr.message);
+                  continue;
+                }
+
+                const localWins =
+                  remoteConflict.type === 'credit_card' ||
+                  localDef.updated_at > remoteConflict.updated_at;
+
+                if (localWins) {
+                  const { server_updated_at: _omit, ...remoteWithoutServerStamp } = remoteConflict;
+                  const { error: demoteErr } = await supabase
+                    .from('accounts')
+                    .upsert(
+                      [
+                        {
+                          ...remoteWithoutServerStamp,
+                          user_id: userId,
+                          is_default: false,
+                          updated_at: localDef.updated_at,
+                        },
+                      ],
+                      { onConflict: 'user_id,id' },
+                    );
+                  if (demoteErr) throw new Error(demoteErr.message);
+
+                  const { error: pushWinErr } = await supabase
+                    .from('accounts')
+                    .upsert([localDef], { onConflict: 'user_id,id' });
+                  if (pushWinErr) throw new Error(pushWinErr.message);
+                } else {
+                  const demotedLocal = {
+                    ...localDef,
+                    is_default: false,
+                  };
+                  const { error: pushDemotedErr } = await supabase
+                    .from('accounts')
+                    .upsert([demotedLocal], { onConflict: 'user_id,id' });
+                  if (pushDemotedErr) throw new Error(pushDemotedErr.message);
+
+                  await repositories.sync.demoteAccountDefaultFromSync(
+                    localDef.id,
+                    remoteConflict.updated_at,
+                  );
+                }
+              }
+            }
+          }
+        } else if (entityType === 'savings_pot') {
+          const rows = group
+            .map((item) => snapshot.savingsPotsById.get(item.entity_id))
+            .filter((pot): pot is NonNullable<typeof pot> => Boolean(pot))
+            .map((pot) => ({
+              user_id: userId,
+              id: pot.id,
+              name: pot.name,
+              description: pot.description,
+              icon: pot.icon,
+              color: pot.color,
+              currency_code: pot.currencyCode,
+              target_amount_minor: pot.targetAmountMinor,
+              target_date: pot.targetDate,
+              linked_account_id: pot.linkedAccountId,
+              sort_order: pot.sortOrder,
+              is_archived: pot.isArchived,
+              deleted_at: pot.deletedAt,
+              created_at: pot.createdAt,
+              updated_at: pot.updatedAt,
+            }));
+          if (rows.length > 0) {
+            const { error } = await supabase
+              .from('savings_pots')
+              .upsert(rows, { onConflict: 'user_id,id' });
+            if (error) throw new Error(error.message);
+          }
         } else if (entityType === 'category') {
           const rows = [];
           for (const item of group) {
@@ -392,6 +550,7 @@ async function pushOutboxForUser(userId: string): Promise<number> {
               title: tx.title,
               amount_minor: tx.amountMinor,
               currency_code: tx.currencyCode,
+              account_id: tx.accountId ?? null,
               category_id: tx.categoryId,
               category_name_snapshot: tx.categoryNameSnapshot,
               payment_method_id: tx.paymentMethodId,
@@ -405,6 +564,113 @@ async function pushOutboxForUser(userId: string): Promise<number> {
           if (rows.length > 0) {
             const { error } = await supabase
               .from('transactions')
+              .upsert(rows, { onConflict: 'user_id,id' });
+            if (error) {
+              // If remote trigger trg_transactions_pot_spend_guard blocked the transaction
+              // transition/deletion because the pending pot_op tombstone hasn't been pushed yet,
+              // push matching tombstoned savings_pot_operations (both in this batch and queued in later batches)
+              // first, then retry transactions upsert.
+              const txIdsInBatch = new Set(rows.map((r) => r.id));
+              const inBatchOps = batch
+                .filter((item) => item.entity_type === 'savings_pot_operation')
+                .map((item) => snapshot.savingsPotOperationsById.get(item.entity_id))
+                .filter(
+                  (op): op is NonNullable<typeof op> =>
+                    Boolean(
+                      op &&
+                        op.deletedAt !== null &&
+                        op.transactionId &&
+                        txIdsInBatch.has(op.transactionId),
+                    ),
+                );
+              const crossBatchOps =
+                repositories.sync.getPendingTombstonedPotSpendOpsForTransactions
+                  ? await repositories.sync.getPendingTombstonedPotSpendOpsForTransactions(
+                      userId,
+                      Array.from(txIdsInBatch),
+                    )
+                  : [];
+              const mergedById = new Map<string, (typeof inBatchOps)[number]>();
+              for (const op of [...inBatchOps, ...crossBatchOps]) {
+                mergedById.set(op.id, op);
+              }
+              const tombstoneOps = Array.from(mergedById.values()).map((op) => ({
+                user_id: userId,
+                id: op.id,
+                operation_type: op.operationType,
+                source_pot_id: op.sourcePotId,
+                destination_pot_id: op.destinationPotId,
+                source_account_id: op.sourceAccountId,
+                transaction_id: op.transactionId ?? null,
+                amount_minor: op.amountMinor,
+                currency_code: op.currencyCode,
+                operation_date: op.operationDate,
+                note: op.note,
+                deleted_at: op.deletedAt,
+                created_at: op.createdAt,
+                updated_at: op.updatedAt,
+              }));
+              if (tombstoneOps.length === 0) {
+                throw new Error(error.message);
+              }
+              const { error: tombstoneErr } = await supabase
+                .from('savings_pot_operations')
+                .upsert(tombstoneOps, { onConflict: 'user_id,id' });
+              if (tombstoneErr) throw new Error(tombstoneErr.message);
+
+              const { error: retryErr } = await supabase
+                .from('transactions')
+                .upsert(rows, { onConflict: 'user_id,id' });
+              if (retryErr) throw new Error(retryErr.message);
+            }
+          }
+        } else if (entityType === 'transfer') {
+          const rows = group
+            .map((item) => snapshot.transfersById.get(item.entity_id))
+            .filter((tr): tr is NonNullable<typeof tr> => Boolean(tr))
+            .map((tr) => ({
+              user_id: userId,
+              id: tr.id,
+              kind: tr.kind,
+              from_account_id: tr.fromAccountId,
+              to_account_id: tr.toAccountId,
+              amount_minor: tr.amountMinor,
+              currency_code: tr.currencyCode,
+              transfer_date: tr.transferDate,
+              note: tr.note,
+              deleted_at: tr.deletedAt,
+              created_at: tr.createdAt,
+              updated_at: tr.updatedAt,
+            }));
+          if (rows.length > 0) {
+            const { error } = await supabase
+              .from('transfers')
+              .upsert(rows, { onConflict: 'user_id,id' });
+            if (error) throw new Error(error.message);
+          }
+        } else if (entityType === 'savings_pot_operation') {
+          const rows = group
+            .map((item) => snapshot.savingsPotOperationsById.get(item.entity_id))
+            .filter((op): op is NonNullable<typeof op> => Boolean(op))
+            .map((op) => ({
+              user_id: userId,
+              id: op.id,
+              operation_type: op.operationType,
+              source_pot_id: op.sourcePotId,
+              destination_pot_id: op.destinationPotId,
+              source_account_id: op.sourceAccountId,
+              transaction_id: op.transactionId ?? null,
+              amount_minor: op.amountMinor,
+              currency_code: op.currencyCode,
+              operation_date: op.operationDate,
+              note: op.note,
+              deleted_at: op.deletedAt,
+              created_at: op.createdAt,
+              updated_at: op.updatedAt,
+            }));
+          if (rows.length > 0) {
+            const { error } = await supabase
+              .from('savings_pot_operations')
               .upsert(rows, { onConflict: 'user_id,id' });
             if (error) throw new Error(error.message);
           }
@@ -475,6 +741,27 @@ interface RemoteSettingsRow {
   server_updated_at: string;
 }
 
+interface RemoteAccountRow {
+  id: string;
+  name: string;
+  type: AccountType;
+  is_savings_account: boolean;
+  currency_code: string;
+  opening_balance_minor: number;
+  opening_debt_minor: number;
+  credit_limit_minor: number | null;
+  icon: string | null;
+  color: string | null;
+  include_in_net_worth: boolean;
+  is_default: boolean;
+  is_archived: boolean;
+  sort_order: number | null;
+  deleted_at: string | null;
+  created_at: string;
+  updated_at: string;
+  server_updated_at: string;
+}
+
 interface RemoteCategoryRow {
   id: string;
   name: string;
@@ -536,6 +823,7 @@ interface RemoteTransactionRow {
   title: string;
   amount_minor: number;
   currency_code: string;
+  account_id?: string | null;
   category_id: string | null;
   category_name_snapshot: string | null;
   payment_method_id: string | null;
@@ -554,6 +842,66 @@ interface RemoteTransactionTagRow {
   deleted_at: string | null;
   updated_at: string;
   server_updated_at: string;
+}
+
+interface RemoteTransferRow {
+  id: string;
+  kind: TransferKind;
+  from_account_id: string;
+  to_account_id: string;
+  amount_minor: number;
+  currency_code: string;
+  transfer_date: string;
+  note: string | null;
+  deleted_at: string | null;
+  created_at: string;
+  updated_at: string;
+  server_updated_at: string;
+}
+
+interface RemoteSavingsPotRow {
+  id: string;
+  name: string;
+  description: string | null;
+  icon: string | null;
+  color: string | null;
+  currency_code: string;
+  target_amount_minor: number | null;
+  target_date: string | null;
+  linked_account_id: string | null;
+  sort_order: number | null;
+  is_archived: boolean;
+  deleted_at: string | null;
+  created_at: string;
+  updated_at: string;
+  server_updated_at: string;
+}
+
+interface RemoteSavingsPotOperationRow {
+  id: string;
+  operation_type: SavingsPotOperationType;
+  source_pot_id: string | null;
+  destination_pot_id: string | null;
+  source_account_id: string;
+  transaction_id?: string | null;
+  amount_minor: number;
+  currency_code: string;
+  operation_date: string;
+  note: string | null;
+  deleted_at: string | null;
+  created_at: string;
+  updated_at: string;
+  server_updated_at: string;
+}
+
+function isMissingOptionalTableError(message: string): boolean {
+  const lower = message.toLowerCase();
+  return (
+    lower.includes('does not exist') ||
+    lower.includes('could not find the table') ||
+    lower.includes('pgrst205') ||
+    lower.includes('42p01')
+  );
 }
 
 async function fetchKeysetIdPages<T extends { id: string; server_updated_at: string }>(
@@ -619,10 +967,14 @@ async function pullRemoteForUser(
 
   const nextCursors = { ...syncState.cursors };
   const bundle: RemoteSyncPullBundle = {
+    accounts: [],
+    savingsPots: [],
     categories: [],
     paymentMethods: [],
     tags: [],
     transactions: [],
+    transfers: [],
+    savingsPotOperations: [],
     transactionTags: [],
     budgets: [],
   };
@@ -693,6 +1045,72 @@ async function pullRemoteForUser(
       updatedAt: settingsRow.updated_at,
     };
     nextCursors.user_settings = { serverUpdatedAt: settingsRow.server_updated_at, id: userId };
+  }
+
+  // 2b. accounts (must precede transactions for FK integrity)
+  const accountPull = await fetchKeysetIdPages<RemoteAccountRow>(
+    'accounts',
+    userId,
+    nextCursors.accounts,
+  );
+  bundle.accounts = accountPull.rows.map((row) => ({
+    id: row.id,
+    name: row.name,
+    type: row.type,
+    isSavingsAccount: Boolean(row.is_savings_account),
+    currencyCode: row.currency_code,
+    openingBalanceMinor: Number(row.opening_balance_minor ?? 0),
+    openingDebtMinor: Number(row.opening_debt_minor ?? 0),
+    creditLimitMinor:
+      row.credit_limit_minor !== null && row.credit_limit_minor !== undefined
+        ? Number(row.credit_limit_minor)
+        : null,
+    icon: row.icon ?? 'wallet',
+    color: row.color ?? '#10B981',
+    includeInNetWorth: row.include_in_net_worth !== false,
+    isDefault: Boolean(row.is_default),
+    isArchived: Boolean(row.is_archived),
+    sortOrder: Number(row.sort_order ?? 0),
+    deletedAt: row.deleted_at,
+    createdAt: row.created_at,
+    updatedAt: row.updated_at,
+  }));
+  if (accountPull.nextCursor) nextCursors.accounts = accountPull.nextCursor;
+  pulledCount += accountPull.rows.length;
+
+  // 2c. savings_pots (must follow accounts and precede savings_pot_operations)
+  try {
+    const potPull = await fetchKeysetIdPages<RemoteSavingsPotRow>(
+      'savings_pots',
+      userId,
+      nextCursors.savings_pots,
+    );
+    bundle.savingsPots = potPull.rows.map((row) => ({
+      id: row.id,
+      name: row.name,
+      description: row.description ?? null,
+      icon: row.icon ?? 'wallet',
+      color: row.color ?? '#10B981',
+      currencyCode: row.currency_code,
+      targetAmountMinor:
+        row.target_amount_minor !== null && row.target_amount_minor !== undefined
+          ? Number(row.target_amount_minor)
+          : null,
+      targetDate: row.target_date ?? null,
+      linkedAccountId: row.linked_account_id ?? null,
+      sortOrder: Number(row.sort_order ?? 0),
+      isArchived: Boolean(row.is_archived),
+      deletedAt: row.deleted_at,
+      createdAt: row.created_at,
+      updatedAt: row.updated_at,
+    }));
+    if (potPull.nextCursor) nextCursors.savings_pots = potPull.nextCursor;
+    pulledCount += potPull.rows.length;
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : '';
+    if (!isMissingOptionalTableError(msg)) {
+      throw err;
+    }
   }
 
   // 3. categories
@@ -808,6 +1226,7 @@ async function pullRemoteForUser(
     title: row.title,
     amountMinor: Number(row.amount_minor),
     currencyCode: row.currency_code,
+    accountId: row.account_id ?? null,
     categoryId: row.category_id,
     categoryNameSnapshot: row.category_name_snapshot ?? 'Category',
     paymentMethodId: row.payment_method_id,
@@ -820,6 +1239,68 @@ async function pullRemoteForUser(
   }));
   if (txPull.nextCursor) nextCursors.transactions = txPull.nextCursor;
   pulledCount += txPull.rows.length;
+
+  // 7b. transfers
+  try {
+    const transferPull = await fetchKeysetIdPages<RemoteTransferRow>(
+      'transfers',
+      userId,
+      nextCursors.transfers,
+    );
+    bundle.transfers = transferPull.rows.map((row) => ({
+      id: row.id,
+      kind: row.kind,
+      fromAccountId: row.from_account_id,
+      toAccountId: row.to_account_id,
+      amountMinor: Number(row.amount_minor),
+      currencyCode: row.currency_code,
+      transferDate: row.transfer_date,
+      note: row.note,
+      deletedAt: row.deleted_at,
+      createdAt: row.created_at,
+      updatedAt: row.updated_at,
+    }));
+    if (transferPull.nextCursor) nextCursors.transfers = transferPull.nextCursor;
+    pulledCount += transferPull.rows.length;
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : '';
+    if (!isMissingOptionalTableError(msg)) {
+      throw err;
+    }
+  }
+
+  // 7c. savings_pot_operations
+  try {
+    const potOpPull = await fetchKeysetIdPages<RemoteSavingsPotOperationRow>(
+      'savings_pot_operations',
+      userId,
+      nextCursors.savings_pot_operations,
+    );
+    bundle.savingsPotOperations = potOpPull.rows.map((row) => ({
+      id: row.id,
+      operationType: row.operation_type,
+      sourcePotId: row.source_pot_id ?? null,
+      destinationPotId: row.destination_pot_id ?? null,
+      sourceAccountId: row.source_account_id,
+      transactionId: row.transaction_id ?? null,
+      amountMinor: Number(row.amount_minor),
+      currencyCode: row.currency_code,
+      operationDate: row.operation_date,
+      note: row.note ?? null,
+      deletedAt: row.deleted_at,
+      createdAt: row.created_at,
+      updatedAt: row.updated_at,
+    }));
+    if (potOpPull.nextCursor) {
+      nextCursors.savings_pot_operations = potOpPull.nextCursor;
+    }
+    pulledCount += potOpPull.rows.length;
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : '';
+    if (!isMissingOptionalTableError(msg)) {
+      throw err;
+    }
+  }
 
   // 8. transaction_tags (composite PK: transaction_id, tag_id)
   let ttCursor = nextCursors.transaction_tags;

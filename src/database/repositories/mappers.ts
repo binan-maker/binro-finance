@@ -1,5 +1,6 @@
 import { DEFAULT_CURRENCY_CODE, type CurrencyConfig } from '@/constants/currencies';
 import type {
+  AccountRow,
   AppSettingsRow,
   BudgetRow,
   CategoryRow,
@@ -7,19 +8,26 @@ import type {
   EntitlementCacheRow,
   NotificationRow,
   PaymentMethodRow,
+  SavingsPotOperationRow,
+  SavingsPotRow,
   SyncStateRow,
   TagRow,
   TransactionRow,
+  TransferRow,
 } from '@/types/database';
 import type {
+  Account,
   AppNotification,
   AppSettings,
   Budget,
   Category,
   PaymentMethodRecord,
+  SavingsPot,
+  SavingsPotOperation,
   SyncStateSnapshot,
   Tag,
   Transaction,
+  Transfer,
   UserEntitlement,
 } from '@/types/models';
 
@@ -27,6 +35,7 @@ export function mapTransactionRow(
   row: TransactionRow,
   fallbackCurrencyCode: string = DEFAULT_CURRENCY_CODE,
   tagIds: string[] = [],
+  savingsPotId: string | null = null,
 ): Transaction {
   return {
     id: row.id,
@@ -34,6 +43,8 @@ export function mapTransactionRow(
     title: row.title,
     amountMinor: row.amount_minor,
     currencyCode: row.currency_code?.trim().toUpperCase() || fallbackCurrencyCode,
+    accountId: row.account_id ?? null,
+    savingsPotId: savingsPotId ?? null,
     categoryId: row.category_id,
     categoryNameSnapshot: row.category_name_snapshot ?? 'Other',
     paymentMethodId: row.payment_method_id ?? null,
@@ -41,6 +52,77 @@ export function mapTransactionRow(
     tagIds,
     transactionDate: row.transaction_date,
     note: row.note,
+    createdAt: row.created_at,
+    updatedAt: row.updated_at,
+  };
+}
+
+export function mapTransferRow(row: TransferRow): Transfer {
+  return {
+    id: row.id,
+    kind: row.kind,
+    fromAccountId: row.from_account_id,
+    toAccountId: row.to_account_id,
+    amountMinor: row.amount_minor,
+    currencyCode: row.currency_code.trim().toUpperCase(),
+    transferDate: row.transfer_date,
+    note: row.note ?? null,
+    createdAt: row.created_at,
+    updatedAt: row.updated_at,
+  };
+}
+
+export function mapSavingsPotRow(row: SavingsPotRow): SavingsPot {
+  return {
+    id: row.id,
+    name: row.name,
+    description: row.description ?? null,
+    icon: row.icon ?? 'wallet',
+    color: row.color ?? '#10B981',
+    currencyCode: row.currency_code.trim().toUpperCase(),
+    targetAmountMinor: row.target_amount_minor ?? null,
+    targetDate: row.target_date ?? null,
+    linkedAccountId: row.linked_account_id ?? null,
+    sortOrder: row.sort_order ?? 0,
+    isArchived: row.is_archived === 1,
+    createdAt: row.created_at,
+    updatedAt: row.updated_at,
+  };
+}
+
+export function mapSavingsPotOperationRow(row: SavingsPotOperationRow): SavingsPotOperation {
+  return {
+    id: row.id,
+    operationType: row.operation_type,
+    sourcePotId: row.source_pot_id ?? null,
+    destinationPotId: row.destination_pot_id ?? null,
+    sourceAccountId: row.source_account_id,
+    transactionId: row.transaction_id ?? null,
+    amountMinor: row.amount_minor,
+    currencyCode: row.currency_code.trim().toUpperCase(),
+    operationDate: row.operation_date,
+    note: row.note ?? null,
+    createdAt: row.created_at,
+    updatedAt: row.updated_at,
+  };
+}
+
+export function mapAccountRow(row: AccountRow): Account {
+  return {
+    id: row.id,
+    name: row.name,
+    type: row.type,
+    isSavingsAccount: row.is_savings_account === 1,
+    currencyCode: row.currency_code.trim().toUpperCase(),
+    openingBalanceMinor: row.opening_balance_minor ?? 0,
+    openingDebtMinor: row.opening_debt_minor ?? 0,
+    creditLimitMinor: row.credit_limit_minor ?? null,
+    icon: row.icon ?? 'wallet',
+    color: row.color ?? '#10B981',
+    includeInNetWorth: row.include_in_net_worth !== 0,
+    isDefault: row.is_default === 1,
+    isArchived: row.is_archived === 1,
+    sortOrder: row.sort_order ?? 0,
     createdAt: row.created_at,
     updatedAt: row.updated_at,
   };

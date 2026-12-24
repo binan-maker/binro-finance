@@ -4,7 +4,7 @@ import {
   isLocalRelativeImagePath,
 } from '@/services/images/mediaPathUtils';
 import type { BackupPayload } from '@/types/database';
-import type { GenderOption, TransactionType } from '@/types/models';
+import type { GenderOption, TransactionType, TransferKind } from '@/types/models';
 
 import { isValidISODate } from './date';
 import { parseMajorToMinor } from './money';
@@ -53,6 +53,8 @@ export function validateTransactionInput(params: {
   title: string;
   rawAmount: string;
   currencyCode: string;
+  accountId?: string | null;
+  requireAccount?: boolean;
   categoryId: string | null;
   transactionDate: string;
   paymentMethod: string;
@@ -77,6 +79,13 @@ export function validateTransactionInput(params: {
   );
   if (!amountResult.valid || amountResult.value === undefined) {
     return { valid: false, error: amountResult.error };
+  }
+
+  if (
+    (params.requireAccount || params.accountId !== undefined) &&
+    (!params.accountId || !params.accountId.trim())
+  ) {
+    return { valid: false, error: 'Please select an eligible account.' };
   }
 
   if (!params.categoryId) {
@@ -133,6 +142,180 @@ export function validatePaymentMethodName(name: string): ValidationResult<string
   return { valid: true, value: trimmed };
 }
 
+export function validateAccountName(name: string): ValidationResult<string> {
+  const trimmed = name.trim();
+  if (!trimmed) {
+    return { valid: false, error: 'Account name is required.' };
+  }
+  if (trimmed.length > 40) {
+    return { valid: false, error: 'Account name must be 40 characters or fewer.' };
+  }
+  return { valid: true, value: trimmed };
+}
+
+export function validateTransferInput(params: {
+  kind: TransferKind;
+  fromAccountId: string | null;
+  toAccountId: string | null;
+  rawAmount: string;
+  currencyCode: string;
+  transferDate: string;
+  availableSourceBalanceMinor?: number;
+  outstandingCardDebtMinor?: number;
+  catalog?: readonly CurrencyConfig[];
+}): ValidationResult<{ amountMinor: number }> {
+  if (!params.fromAccountId || !params.fromAccountId.trim()) {
+    return { valid: false, error: 'Please select a source account.' };
+  }
+  if (!params.toAccountId || !params.toAccountId.trim()) {
+    return {
+      valid: false,
+      error:
+        params.kind === 'credit_card_repayment'
+          ? 'Please select a credit card to repay.'
+          : 'Please select a destination account.',
+    };
+  }
+  if (params.fromAccountId === params.toAccountId) {
+    return { valid: false, error: 'Source and destination accounts must be different.' };
+  }
+  if (!isValidIsoCurrencyCode(params.currencyCode)) {
+    return { valid: false, error: 'Please select a valid currency.' };
+  }
+  const amountResult = validatePositiveAmountInput(
+    params.rawAmount,
+    params.currencyCode,
+    params.catalog,
+  );
+  if (!amountResult.valid || amountResult.value === undefined) {
+    return { valid: false, error: amountResult.error };
+  }
+  if (!isValidISODate(params.transferDate)) {
+    return { valid: false, error: 'Please select a valid transfer date.' };
+  }
+  if (
+    params.availableSourceBalanceMinor !== undefined &&
+    amountResult.value > params.availableSourceBalanceMinor
+  ) {
+    return {
+      valid: false,
+      error: 'Insufficient balance in source account for this transfer.',
+    };
+  }
+  if (params.kind === 'credit_card_repayment' && params.outstandingCardDebtMinor !== undefined) {
+    if (params.outstandingCardDebtMinor <= 0) {
+      return {
+        valid: false,
+        error: 'This credit card has no outstanding debt to repay.',
+      };
+    }
+    if (amountResult.value > params.outstandingCardDebtMinor) {
+      return {
+        valid: false,
+        error: 'Repayment amount cannot exceed the outstanding credit card debt.',
+      };
+    }
+  }
+  return { valid: true, value: { amountMinor: amountResult.value } };
+}
+
+export function validateSavingsPotName(name: string): ValidationResult<string> {
+  const trimmed = name.trim();
+  if (!trimmed) {
+    return { valid: false, error: 'Savings pot name is required.' };
+  }
+  if (trimmed.length > 40) {
+    return { valid: false, error: 'Savings pot name must be 40 characters or fewer.' };
+  }
+  return { valid: true, value: trimmed };
+}
+
+export function validateSavingsPotInput(params: {
+  name: string;
+  currencyCode: string;
+  rawTargetAmount?: string;
+  targetDate?: string | null;
+  catalog?: readonly CurrencyConfig[];
+}): ValidationResult<{
+  name: string;
+  targetAmountMinor: number | null;
+  targetDate: string | null;
+}> {
+  const nameCheck = validateSavingsPotName(params.name);
+  if (!nameCheck.valid || !nameCheck.value) {
+    return { valid: false, error: nameCheck.error };
+  }
+
+  if (!isValidIsoCurrencyCode(params.currencyCode)) {
+    return { valid: false, error: 'Please select a valid currency.' };
+  }
+
+  let targetAmountMinor: number | null = null;
+  const rawTarget = params.rawTargetAmount?.trim() ?? '';
+  if (rawTarget.length > 0) {
+    const parsed = validatePositiveAmountInput(
+      rawTarget,
+      params.currencyCode,
+      params.catalog,
+    );
+    if (!parsed.valid || parsed.value === undefined) {
+      return {
+        valid: false,
+        error: 'Target amount must be greater than zero when provided.',
+      };
+    }
+    targetAmountMinor = parsed.value;
+  }
+
+  const trimmedDate = params.targetDate?.trim() ?? '';
+  if (trimmedDate.length > 0 && !isValidISODate(trimmedDate)) {
+    return { valid: false, error: 'Target date must be a valid ISO date.' };
+  }
+
+  return {
+    valid: true,
+    value: {
+      name: nameCheck.value,
+      targetAmountMinor,
+      targetDate: trimmedDate.length > 0 ? trimmedDate : null,
+    },
+  };
+}
+
+export function validatePotOperationInput(params: {
+  rawAmount: string;
+  currencyCode: string;
+  operationDate: string;
+  maxAvailableMinor?: number;
+  insufficientError?: string;
+  catalog?: readonly CurrencyConfig[];
+}): ValidationResult<{ amountMinor: number }> {
+  if (!isValidIsoCurrencyCode(params.currencyCode)) {
+    return { valid: false, error: 'Please select a valid currency.' };
+  }
+  const amountResult = validatePositiveAmountInput(
+    params.rawAmount,
+    params.currencyCode,
+    params.catalog,
+  );
+  if (!amountResult.valid || amountResult.value === undefined) {
+    return { valid: false, error: amountResult.error };
+  }
+  if (!isValidISODate(params.operationDate)) {
+    return { valid: false, error: 'Please select a valid operation date.' };
+  }
+  if (
+    params.maxAvailableMinor !== undefined &&
+    amountResult.value > params.maxAvailableMinor
+  ) {
+    return {
+      valid: false,
+      error: params.insufficientError ?? 'Amount exceeds the available balance.',
+    };
+  }
+  return { valid: true, value: { amountMinor: amountResult.value } };
+}
+
 const VALID_THEMES = ['system', 'light', 'dark'] as const;
 const VALID_DATE_FORMATS = ['YYYY-MM-DD', 'DD/MM/YYYY', 'MM/DD/YYYY', 'DD MMM YYYY'] as const;
 const VALID_GENDERS: readonly GenderOption[] = [
@@ -177,7 +360,11 @@ export function validateBackupPayload(raw: unknown): ValidationResult<BackupPayl
       candidate.schemaVersion !== 2 &&
       candidate.schemaVersion !== 3 &&
       candidate.schemaVersion !== 4 &&
-      candidate.schemaVersion !== 5)
+      candidate.schemaVersion !== 5 &&
+      candidate.schemaVersion !== 6 &&
+      candidate.schemaVersion !== 7 &&
+      candidate.schemaVersion !== 8 &&
+      candidate.schemaVersion !== 9)
   ) {
     return { valid: false, error: 'Unsupported or missing backup schema version.' };
   }
@@ -244,6 +431,65 @@ export function validateBackupPayload(raw: unknown): ValidationResult<BackupPayl
     return { valid: false, error: 'Backup payment methods must be a list.' };
   }
 
+  if (candidate.accounts !== undefined && !Array.isArray(candidate.accounts)) {
+    return { valid: false, error: 'Backup accounts must be a list.' };
+  }
+
+  if (Array.isArray(candidate.accounts)) {
+    const seenDefaultCurrencies = new Set<string>();
+    for (const acc of candidate.accounts) {
+      const rec = acc as Record<string, unknown>;
+      const validType =
+        rec?.type === 'cash' ||
+        rec?.type === 'bank' ||
+        rec?.type === 'wallet' ||
+        rec?.type === 'credit_card';
+      const accCurrency =
+        typeof rec?.currencyCode === 'string' ? rec.currencyCode.trim().toUpperCase() : '';
+      if (
+        !acc ||
+        typeof acc !== 'object' ||
+        !isNonEmptyString(rec.id) ||
+        !isNonEmptyString(rec.name) ||
+        !validType ||
+        typeof rec.isSavingsAccount !== 'boolean' ||
+        !isValidIsoCurrencyCode(accCurrency) ||
+        typeof rec.openingBalanceMinor !== 'number' ||
+        !Number.isSafeInteger(rec.openingBalanceMinor) ||
+        rec.openingBalanceMinor < 0 ||
+        typeof rec.openingDebtMinor !== 'number' ||
+        !Number.isSafeInteger(rec.openingDebtMinor) ||
+        rec.openingDebtMinor < 0 ||
+        (rec.creditLimitMinor !== null &&
+          rec.creditLimitMinor !== undefined &&
+          (typeof rec.creditLimitMinor !== 'number' ||
+            !Number.isSafeInteger(rec.creditLimitMinor) ||
+            rec.creditLimitMinor <= 0)) ||
+        typeof rec.isDefault !== 'boolean' ||
+        typeof rec.isArchived !== 'boolean' ||
+        !isNonEmptyString(rec.createdAt) ||
+        !isNonEmptyString(rec.updatedAt) ||
+        (rec.type === 'credit_card' &&
+          (rec.isSavingsAccount || rec.openingBalanceMinor !== 0 || rec.isDefault)) ||
+        (rec.isArchived && rec.isDefault) ||
+        (rec.type !== 'credit_card' &&
+          (rec.openingDebtMinor !== 0 ||
+            (rec.creditLimitMinor !== null && rec.creditLimitMinor !== undefined)))
+      ) {
+        return { valid: false, error: 'Backup contains an invalid account record.' };
+      }
+      if (rec.isDefault) {
+        if (seenDefaultCurrencies.has(accCurrency)) {
+          return {
+            valid: false,
+            error: `Backup contains multiple default accounts for ${accCurrency}.`,
+          };
+        }
+        seenDefaultCurrencies.add(accCurrency);
+      }
+    }
+  }
+
   for (const cat of candidate.categories) {
     const rec = cat as Record<string, unknown>;
     if (
@@ -253,6 +499,7 @@ export function validateBackupPayload(raw: unknown): ValidationResult<BackupPayl
       !isNonEmptyString(rec.name) ||
       (rec.type !== 'income' && rec.type !== 'expense') ||
       (rec.parentId !== undefined && rec.parentId !== null && !isNonEmptyString(rec.parentId)) ||
+      (isNonEmptyString(rec.parentId) && rec.parentId === rec.id) ||
       typeof rec.icon !== 'string' ||
       typeof rec.color !== 'string' ||
       (rec.imageUri !== undefined && rec.imageUri !== null && typeof rec.imageUri !== 'string') ||
@@ -373,6 +620,280 @@ export function validateBackupPayload(raw: unknown): ValidationResult<BackupPayl
       !isNonEmptyString(rec.updatedAt)
     ) {
       return { valid: false, error: 'Backup contains an invalid budget record.' };
+    }
+  }
+
+  if (candidate.transfers !== undefined) {
+    if (!Array.isArray(candidate.transfers)) {
+      return { valid: false, error: 'Backup transfers must be a list.' };
+    }
+    const accountById = new Map<string, { type: string; currencyCode: string }>();
+    if (Array.isArray(candidate.accounts)) {
+      for (const acc of candidate.accounts) {
+        const rec = acc as Record<string, unknown>;
+        if (isNonEmptyString(rec.id) && typeof rec.type === 'string' && typeof rec.currencyCode === 'string') {
+          accountById.set(rec.id, {
+            type: rec.type,
+            currencyCode: rec.currencyCode.trim().toUpperCase(),
+          });
+        }
+      }
+    }
+    for (const tr of candidate.transfers) {
+      const rec = tr as Record<string, unknown>;
+      const validKind = rec?.kind === 'transfer' || rec?.kind === 'credit_card_repayment';
+      const trCurrency =
+        typeof rec?.currencyCode === 'string' ? rec.currencyCode.trim().toUpperCase() : '';
+      if (
+        !tr ||
+        typeof tr !== 'object' ||
+        !isNonEmptyString(rec.id) ||
+        !validKind ||
+        !isNonEmptyString(rec.fromAccountId) ||
+        !isNonEmptyString(rec.toAccountId) ||
+        rec.fromAccountId === rec.toAccountId ||
+        typeof rec.amountMinor !== 'number' ||
+        !Number.isSafeInteger(rec.amountMinor) ||
+        rec.amountMinor <= 0 ||
+        !isValidIsoCurrencyCode(trCurrency) ||
+        typeof rec.transferDate !== 'string' ||
+        !isValidISODate(rec.transferDate) ||
+        (rec.note !== null && rec.note !== undefined && typeof rec.note !== 'string') ||
+        !isNonEmptyString(rec.createdAt) ||
+        !isNonEmptyString(rec.updatedAt)
+      ) {
+        return { valid: false, error: 'Backup contains an invalid transfer record.' };
+      }
+
+      if (Array.isArray(candidate.accounts)) {
+        const fromAcc = accountById.get(rec.fromAccountId as string);
+        const toAcc = accountById.get(rec.toAccountId as string);
+        if (!fromAcc || !toAcc) {
+          return { valid: false, error: 'Backup transfer references a missing account.' };
+        }
+        if (fromAcc.currencyCode !== trCurrency || toAcc.currencyCode !== trCurrency) {
+          return { valid: false, error: 'Backup transfer currency does not match its accounts.' };
+        }
+        if (fromAcc.type === 'credit_card') {
+          return { valid: false, error: 'Backup transfer cannot originate from a credit card.' };
+        }
+        if (rec.kind === 'transfer' && toAcc.type === 'credit_card') {
+          return { valid: false, error: 'Backup regular transfer cannot target a credit card.' };
+        }
+        if (rec.kind === 'credit_card_repayment' && toAcc.type !== 'credit_card') {
+          return { valid: false, error: 'Backup credit-card repayment must target a credit card.' };
+        }
+      }
+    }
+  }
+
+  const potById = new Map<string, { currencyCode: string }>();
+  if (candidate.savingsPots !== undefined) {
+    if (!Array.isArray(candidate.savingsPots)) {
+      return { valid: false, error: 'Backup savings pots must be a list.' };
+    }
+    const accountById = new Map<string, { type: string; currencyCode: string }>();
+    if (Array.isArray(candidate.accounts)) {
+      for (const acc of candidate.accounts) {
+        const rec = acc as Record<string, unknown>;
+        if (isNonEmptyString(rec.id) && typeof rec.type === 'string' && typeof rec.currencyCode === 'string') {
+          accountById.set(rec.id, {
+            type: rec.type,
+            currencyCode: rec.currencyCode.trim().toUpperCase(),
+          });
+        }
+      }
+    }
+
+    for (const pot of candidate.savingsPots) {
+      const rec = pot as Record<string, unknown>;
+      const potCurrency =
+        typeof rec?.currencyCode === 'string' ? rec.currencyCode.trim().toUpperCase() : '';
+      if (
+        !pot ||
+        typeof pot !== 'object' ||
+        !isNonEmptyString(rec.id) ||
+        !isNonEmptyString(rec.name) ||
+        (rec.description !== undefined && rec.description !== null && typeof rec.description !== 'string') ||
+        !isValidIsoCurrencyCode(potCurrency) ||
+        (rec.targetAmountMinor !== undefined &&
+          rec.targetAmountMinor !== null &&
+          (typeof rec.targetAmountMinor !== 'number' ||
+            !Number.isSafeInteger(rec.targetAmountMinor) ||
+            rec.targetAmountMinor <= 0)) ||
+        (rec.targetDate !== undefined &&
+          rec.targetDate !== null &&
+          (typeof rec.targetDate !== 'string' || !isValidISODate(rec.targetDate))) ||
+        (rec.linkedAccountId !== undefined &&
+          rec.linkedAccountId !== null &&
+          !isNonEmptyString(rec.linkedAccountId)) ||
+        typeof rec.isArchived !== 'boolean' ||
+        !isNonEmptyString(rec.createdAt) ||
+        !isNonEmptyString(rec.updatedAt)
+      ) {
+        return { valid: false, error: 'Backup contains an invalid savings pot record.' };
+      }
+
+      if (rec.linkedAccountId && Array.isArray(candidate.accounts)) {
+        const linked = accountById.get(rec.linkedAccountId as string);
+        if (!linked || linked.type === 'credit_card' || linked.currencyCode !== potCurrency) {
+          return {
+            valid: false,
+            error: 'Backup savings pot linked account is missing, a credit card, or currency mismatched.',
+          };
+        }
+      }
+
+      potById.set(rec.id, { currencyCode: potCurrency });
+    }
+  }
+
+  if (candidate.savingsPotOperations !== undefined) {
+    if (!Array.isArray(candidate.savingsPotOperations)) {
+      return { valid: false, error: 'Backup savings pot operations must be a list.' };
+    }
+    const accountById = new Map<string, { type: string; currencyCode: string }>();
+    if (Array.isArray(candidate.accounts)) {
+      for (const acc of candidate.accounts) {
+        const rec = acc as Record<string, unknown>;
+        if (isNonEmptyString(rec.id) && typeof rec.type === 'string' && typeof rec.currencyCode === 'string') {
+          accountById.set(rec.id, {
+            type: rec.type,
+            currencyCode: rec.currencyCode.trim().toUpperCase(),
+          });
+        }
+      }
+    }
+
+    const txById = new Map<
+      string,
+      { type: string; amountMinor: number; currencyCode: string; accountId: string | null }
+    >();
+    for (const tx of candidate.transactions) {
+      const rec = tx as Record<string, unknown>;
+      if (isNonEmptyString(rec.id) && typeof rec.type === 'string') {
+        const txCurrency =
+          rec.currencyCode === undefined
+            ? settingsCurrency
+            : typeof rec.currencyCode === 'string'
+              ? rec.currencyCode.trim().toUpperCase()
+              : '';
+        txById.set(rec.id, {
+          type: rec.type,
+          amountMinor: Number(rec.amountMinor),
+          currencyCode: txCurrency,
+          accountId: isNonEmptyString(rec.accountId) ? rec.accountId : null,
+        });
+      }
+    }
+
+    const seenExpenseSpendTxIds = new Set<string>();
+    for (const op of candidate.savingsPotOperations) {
+      const rec = op as Record<string, unknown>;
+      const opType = rec?.operationType;
+      const validType =
+        opType === 'allocation' ||
+        opType === 'release' ||
+        opType === 'pot_transfer' ||
+        opType === 'expense_spend';
+      const opCurrency =
+        typeof rec?.currencyCode === 'string' ? rec.currencyCode.trim().toUpperCase() : '';
+      const hasSrc = isNonEmptyString(rec?.sourcePotId);
+      const hasDst = isNonEmptyString(rec?.destinationPotId);
+      const hasTx = isNonEmptyString(rec?.transactionId);
+      const validShape =
+        (opType === 'allocation' &&
+          (rec.sourcePotId === null || rec.sourcePotId === undefined) &&
+          hasDst &&
+          (rec.transactionId === null || rec.transactionId === undefined)) ||
+        (opType === 'release' &&
+          hasSrc &&
+          (rec.destinationPotId === null || rec.destinationPotId === undefined) &&
+          (rec.transactionId === null || rec.transactionId === undefined)) ||
+        (opType === 'pot_transfer' &&
+          hasSrc &&
+          hasDst &&
+          rec.sourcePotId !== rec.destinationPotId &&
+          (rec.transactionId === null || rec.transactionId === undefined)) ||
+        (opType === 'expense_spend' &&
+          hasSrc &&
+          (rec.destinationPotId === null || rec.destinationPotId === undefined) &&
+          hasTx);
+
+      if (
+        !op ||
+        typeof op !== 'object' ||
+        !isNonEmptyString(rec.id) ||
+        !validType ||
+        !validShape ||
+        !isNonEmptyString(rec.sourceAccountId) ||
+        typeof rec.amountMinor !== 'number' ||
+        !Number.isSafeInteger(rec.amountMinor) ||
+        rec.amountMinor <= 0 ||
+        !isValidIsoCurrencyCode(opCurrency) ||
+        typeof rec.operationDate !== 'string' ||
+        !isValidISODate(rec.operationDate) ||
+        (rec.note !== null && rec.note !== undefined && typeof rec.note !== 'string') ||
+        !isNonEmptyString(rec.createdAt) ||
+        !isNonEmptyString(rec.updatedAt)
+      ) {
+        return { valid: false, error: 'Backup contains an invalid savings pot operation record.' };
+      }
+
+      if (opType === 'expense_spend') {
+        const linkedTxId = rec.transactionId as string;
+        if (seenExpenseSpendTxIds.has(linkedTxId)) {
+          return {
+            valid: false,
+            error: 'Backup contains duplicate pot spend operations for the same transaction.',
+          };
+        }
+        seenExpenseSpendTxIds.add(linkedTxId);
+        const linkedTx = txById.get(linkedTxId);
+        if (
+          !linkedTx ||
+          linkedTx.type !== 'expense' ||
+          linkedTx.amountMinor !== rec.amountMinor ||
+          linkedTx.currencyCode !== opCurrency ||
+          (linkedTx.accountId !== null && linkedTx.accountId !== rec.sourceAccountId)
+        ) {
+          return {
+            valid: false,
+            error: 'Backup pot expense spend references a missing or mismatched expense transaction.',
+          };
+        }
+      }
+
+      if (Array.isArray(candidate.accounts)) {
+        const acc = accountById.get(rec.sourceAccountId as string);
+        if (!acc || acc.type === 'credit_card' || acc.currencyCode !== opCurrency) {
+          return {
+            valid: false,
+            error: 'Backup pot operation references an invalid or mismatched backing account.',
+          };
+        }
+      }
+
+      if (Array.isArray(candidate.savingsPots)) {
+        if (hasSrc) {
+          const srcPot = potById.get(rec.sourcePotId as string);
+          if (!srcPot || srcPot.currencyCode !== opCurrency) {
+            return {
+              valid: false,
+              error: 'Backup pot operation source pot is missing or currency mismatched.',
+            };
+          }
+        }
+        if (hasDst) {
+          const dstPot = potById.get(rec.destinationPotId as string);
+          if (!dstPot || dstPot.currencyCode !== opCurrency) {
+            return {
+              valid: false,
+              error: 'Backup pot operation destination pot is missing or currency mismatched.',
+            };
+          }
+        }
+      }
     }
   }
 

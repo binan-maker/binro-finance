@@ -34,7 +34,10 @@ import {
   loadCachedEntitlement,
   refreshUserEntitlement,
 } from '@/services/entitlements/entitlementService';
-import { clearAllStoredImages } from '@/services/images/localImageStorage';
+import {
+  clearAllStoredImages,
+  deleteStoredImage,
+} from '@/services/images/localImageStorage';
 import {
   checkRemoteAccountExists,
   fetchRemoteProfileRow,
@@ -46,33 +49,50 @@ import {
   waitForInFlightSync,
 } from '@/services/sync/syncEngine';
 import type {
+  AllocateToPotInput,
   BackupPayload,
+  CreateAccountInput,
   CreateCategoryInput,
   CreateNotificationInput,
   CreatePaymentMethodInput,
+  CreateSavingsPotInput,
   CreateTagInput,
   CreateTransactionInput,
+  CreateTransferInput,
+  ReleaseFromPotInput,
   RestoreResult,
+  TransferBetweenPotsInput,
+  UpdateAccountInput,
   UpdateCategoryInput,
   UpdatePaymentMethodInput,
+  UpdateSavingsPotInput,
   UpdateSettingsInput,
   UpdateTagInput,
   UpdateTransactionInput,
+  UpdateTransferInput,
   UpsertBudgetInput,
 } from '@/types/database';
 import type {
+  Account,
   AppNotification,
   AppSettings,
   Budget,
   Category,
   PaymentMethodRecord,
+  SavingsPot,
+  SavingsPotOperation,
   SyncStateSnapshot,
   Tag,
   Transaction,
   TransactionType,
+  Transfer,
   UserEntitlement,
 } from '@/types/models';
 import type { TransactionFilterState } from '@/types/reports';
+import {
+  buildAccountPreferenceKey,
+  parseLastUsedAccountMap,
+} from '@/utils/accountSelection';
 import { addDaysToISODate, getTodayISODate, parseISODateParts } from '@/utils/date';
 import { formatMoney } from '@/utils/money';
 import { reconcileLocalAndRemoteProfile } from '@/utils/profile';
@@ -80,6 +100,8 @@ import { reconcileLocalAndRemoteProfile } from '@/utils/profile';
 const HOME_SIGNIN_REMINDER_DISMISSED_KEY = 'binro_home_signin_reminder_dismissed';
 const TRANSACTIONS_SIGNIN_REMINDER_DISMISSED_KEY =
   'binro_transactions_signin_reminder_dismissed';
+const LAST_USED_ACCOUNT_BY_TYPE_CURRENCY_KEY =
+  'binro_last_used_account_by_type_currency';
 
 export interface TransactionDraft {
   mode: 'create' | 'edit';
@@ -88,6 +110,8 @@ export interface TransactionDraft {
   type: TransactionType;
   amountText: string;
   currencyCode: string;
+  accountId: string | null;
+  savingsPotId: string | null;
   title: string;
   categoryId: string | null;
   tagIds: string[];
@@ -166,16 +190,21 @@ interface AppStoreState {
   isLoading: boolean;
   error: string | null;
   settings: AppSettings;
+  accounts: Account[];
+  savingsPots: SavingsPot[];
+  savingsPotOperations: SavingsPotOperation[];
   categories: Category[];
   tags: Tag[];
   paymentMethods: PaymentMethodRecord[];
   currencies: CurrencyConfig[];
   transactions: Transaction[];
+  transfers: Transfer[];
   budgets: Budget[];
   notifications: AppNotification[];
   transactionFilters: TransactionFilterState;
   transactionDraft: TransactionDraft | null;
   onboardingCurrencyCode: string | null;
+  accountDraftCurrency: string | null;
   openingBalanceDraft: OpeningBalanceDraft | null;
 
   authUser: GoogleAuthUserProfile | null;
@@ -186,6 +215,7 @@ interface AppStoreState {
   accountSwitchConflict: AccountSwitchConflict | null;
   homeSignInReminderDismissed: boolean;
   transactionsSignInReminderDismissed: boolean;
+  lastUsedAccountByTypeCurrency: Record<string, string>;
 
   initializeApp: () => Promise<void>;
   refreshData: () => Promise<void>;
@@ -199,6 +229,7 @@ interface AppStoreState {
   patchTransactionDraft: (patch: Partial<TransactionDraft>) => void;
   clearTransactionDraft: () => void;
   setOnboardingCurrencyCode: (code: string | null) => void;
+  setAccountDraftCurrency: (code: string | null) => void;
   setOpeningBalanceDraft: (draft: OpeningBalanceDraft | null) => void;
   completeOnboarding: (params: {
     currencyCode: string;
@@ -206,9 +237,29 @@ interface AppStoreState {
   }) => Promise<void>;
   updateSettings: (input: UpdateSettingsInput) => Promise<void>;
 
+  createAccount: (input: CreateAccountInput) => Promise<Account>;
+  updateAccount: (id: string, input: UpdateAccountInput) => Promise<Account>;
+  setDefaultAccount: (id: string) => Promise<Account>;
+  archiveAccount: (id: string, replacementDefaultAccountId?: string) => Promise<Account>;
+  restoreAccount: (id: string) => Promise<Account>;
+  deleteAccount: (id: string) => Promise<void>;
+
   createTransaction: (input: CreateTransactionInput) => Promise<Transaction>;
   updateTransaction: (id: string, input: UpdateTransactionInput) => Promise<Transaction>;
   deleteTransaction: (id: string) => Promise<void>;
+
+  createTransfer: (input: CreateTransferInput) => Promise<Transfer>;
+  updateTransfer: (id: string, input: UpdateTransferInput) => Promise<Transfer>;
+  deleteTransfer: (id: string) => Promise<void>;
+
+  createSavingsPot: (input: CreateSavingsPotInput) => Promise<SavingsPot>;
+  updateSavingsPot: (id: string, input: UpdateSavingsPotInput) => Promise<SavingsPot>;
+  archiveSavingsPot: (id: string) => Promise<SavingsPot>;
+  restoreSavingsPot: (id: string) => Promise<SavingsPot>;
+  deleteSavingsPot: (id: string) => Promise<void>;
+  allocateToPot: (input: AllocateToPotInput) => Promise<SavingsPotOperation>;
+  releaseFromPot: (input: ReleaseFromPotInput) => Promise<SavingsPotOperation>;
+  transferBetweenPots: (input: TransferBetweenPotsInput) => Promise<SavingsPotOperation>;
 
   createCategory: (input: CreateCategoryInput) => Promise<Category>;
   updateCategory: (id: string, input: UpdateCategoryInput) => Promise<Category>;
@@ -254,11 +305,15 @@ interface AppStoreState {
 async function loadSnapshot() {
   const [
     settings,
+    accounts,
+    savingsPots,
+    savingsPotOperations,
     categories,
     tags,
     paymentMethods,
     cachedCurrencies,
     transactions,
+    transfers,
     budgets,
     notifications,
     syncState,
@@ -266,11 +321,15 @@ async function loadSnapshot() {
     entitlement,
   ] = await Promise.all([
     repositories.settings.get(),
+    repositories.accounts.getAll({ includeArchived: true }),
+    repositories.savingsPots.getAllPots({ includeArchived: true }),
+    repositories.savingsPots.getAllOperations(),
     repositories.categories.getAll({ includeArchived: true }),
     repositories.tags.getAll({ includeArchived: true }),
     repositories.paymentMethods.getAll({ includeArchived: true }),
     repositories.currencies.getAll(),
     repositories.transactions.getAll(),
+    repositories.transfers.getAll(),
     repositories.budgets.getAll(),
     repositories.notifications.getAll(),
     repositories.sync.getSyncState(),
@@ -284,11 +343,15 @@ async function loadSnapshot() {
 
   return {
     settings,
+    accounts,
+    savingsPots,
+    savingsPotOperations,
     categories,
     tags,
     paymentMethods,
     currencies,
     transactions,
+    transfers,
     budgets,
     notifications,
     syncState,
@@ -310,16 +373,21 @@ export const useAppStore = create<AppStoreState>((set, get) => {
     isLoading: false,
     error: null,
     settings: DEFAULT_SETTINGS,
+    accounts: [],
+    savingsPots: [],
+    savingsPotOperations: [],
     categories: [],
     tags: [],
     paymentMethods: [],
     currencies: [...FALLBACK_CURRENCIES],
     transactions: [],
+    transfers: [],
     budgets: [],
     notifications: [],
     transactionFilters: createDefaultTransactionFilters(),
     transactionDraft: null,
     onboardingCurrencyCode: null,
+    accountDraftCurrency: null,
     openingBalanceDraft: null,
 
     authUser: null,
@@ -330,6 +398,7 @@ export const useAppStore = create<AppStoreState>((set, get) => {
     accountSwitchConflict: null,
     homeSignInReminderDismissed: false,
     transactionsSignInReminderDismissed: false,
+    lastUsedAccountByTypeCurrency: {},
 
     initializeApp: async () => {
       if (get().isLoading) return;
@@ -341,15 +410,18 @@ export const useAppStore = create<AppStoreState>((set, get) => {
 
         let homeDismissed = false;
         let txDismissed = false;
+        let lastUsedAccountByTypeCurrency: Record<string, string> = {};
         try {
-          const [rawHome, rawTx] = await Promise.all([
+          const [rawHome, rawTx, rawLastUsedAccounts] = await Promise.all([
             AsyncStorage.getItem(HOME_SIGNIN_REMINDER_DISMISSED_KEY),
             AsyncStorage.getItem(TRANSACTIONS_SIGNIN_REMINDER_DISMISSED_KEY),
+            AsyncStorage.getItem(LAST_USED_ACCOUNT_BY_TYPE_CURRENCY_KEY),
           ]);
           homeDismissed = rawHome === 'true';
           txDismissed = rawTx === 'true';
+          lastUsedAccountByTypeCurrency = parseLastUsedAccountMap(rawLastUsedAccounts);
         } catch {
-          // Default to visible when local preference storage is unavailable
+          // Default to visible / empty when local preference storage is unavailable
         }
 
         // Only detect device currency on first launch when no saved preference exists
@@ -360,7 +432,13 @@ export const useAppStore = create<AppStoreState>((set, get) => {
             openingBalanceCurrencyCode: detectedCurrency,
             currencyInitialized: true,
           });
-          snapshot = { ...snapshot, settings: updatedSettings };
+          await repositories.accounts.setupOnboardingAccount({
+            currencyCode: detectedCurrency,
+          });
+          const refreshedAccounts = await repositories.accounts.getAll({
+            includeArchived: true,
+          });
+          snapshot = { ...snapshot, settings: updatedSettings, accounts: refreshedAccounts };
         }
 
         set({
@@ -368,6 +446,7 @@ export const useAppStore = create<AppStoreState>((set, get) => {
           isLoading: false,
           homeSignInReminderDismissed: homeDismissed,
           transactionsSignInReminderDismissed: txDismissed,
+          lastUsedAccountByTypeCurrency,
           ...snapshot,
         });
 
@@ -462,6 +541,10 @@ export const useAppStore = create<AppStoreState>((set, get) => {
       set({ onboardingCurrencyCode: code });
     },
 
+    setAccountDraftCurrency: (code) => {
+      set({ accountDraftCurrency: code });
+    },
+
     setOpeningBalanceDraft: (draft) => {
       set({ openingBalanceDraft: draft });
     },
@@ -469,27 +552,31 @@ export const useAppStore = create<AppStoreState>((set, get) => {
     completeOnboarding: async ({ currencyCode, openingBalanceMinor }) => {
       set({ isLoading: true, error: null });
       try {
-        const currentSettings = get().settings;
-        const nextOpeningBalanceMinor =
-          openingBalanceMinor !== undefined
-            ? openingBalanceMinor
-            : currentSettings.openingBalanceMinor;
-        const nextOpeningBalanceCurrencyCode =
-          openingBalanceMinor !== undefined
-            ? currencyCode
-            : currentSettings.openingBalanceMinor > 0
-              ? currentSettings.openingBalanceCurrencyCode
-              : currencyCode;
+        const normalizedCurrency = currencyCode.trim().toUpperCase();
+        await repositories.accounts.setupOnboardingAccount({
+          currencyCode: normalizedCurrency,
+          openingBalanceMinor,
+        });
 
         const updated = await repositories.settings.update({
-          currencyCode,
-          openingBalanceMinor: nextOpeningBalanceMinor,
-          openingBalanceCurrencyCode: nextOpeningBalanceCurrencyCode,
+          currencyCode: normalizedCurrency,
+          openingBalanceMinor: 0,
+          openingBalanceCurrencyCode: normalizedCurrency,
           onboardingCompleted: true,
           currencyInitialized: true,
         });
-        set({ settings: updated, onboardingCurrencyCode: null, isLoading: false });
-        void trackAnalyticsEvent('onboarding_completed', { currency_code: currencyCode });
+        const [accounts, pendingOutboxCount] = await Promise.all([
+          repositories.accounts.getAll({ includeArchived: true }),
+          repositories.sync.getPendingOutboxCount(),
+        ]);
+        set({
+          settings: updated,
+          accounts,
+          pendingOutboxCount,
+          onboardingCurrencyCode: null,
+          isLoading: false,
+        });
+        void trackAnalyticsEvent('onboarding_completed', { currency_code: normalizedCurrency });
         scheduleBackgroundSync();
       } catch (error) {
         set({
@@ -515,13 +602,110 @@ export const useAppStore = create<AppStoreState>((set, get) => {
       }
     },
 
-    createTransaction: async (input) => {
-      const created = await repositories.transactions.create(input);
-      const [transactions, pendingOutboxCount] = await Promise.all([
-        repositories.transactions.getAll(),
+    createAccount: async (input) => {
+      const created = await repositories.accounts.create(input);
+      const [accounts, pendingOutboxCount] = await Promise.all([
+        repositories.accounts.getAll({ includeArchived: true }),
         repositories.sync.getPendingOutboxCount(),
       ]);
-      set({ transactions, pendingOutboxCount });
+      set({ accounts, pendingOutboxCount });
+      scheduleBackgroundSync();
+      return created;
+    },
+
+    updateAccount: async (id, input) => {
+      const updated = await repositories.accounts.update(id, input);
+      const [accounts, pendingOutboxCount] = await Promise.all([
+        repositories.accounts.getAll({ includeArchived: true }),
+        repositories.sync.getPendingOutboxCount(),
+      ]);
+      set({ accounts, pendingOutboxCount });
+      scheduleBackgroundSync();
+      return updated;
+    },
+
+    setDefaultAccount: async (id) => {
+      const updated = await repositories.accounts.setDefault(id);
+      const [accounts, pendingOutboxCount] = await Promise.all([
+        repositories.accounts.getAll({ includeArchived: true }),
+        repositories.sync.getPendingOutboxCount(),
+      ]);
+      set({ accounts, pendingOutboxCount });
+      scheduleBackgroundSync();
+      return updated;
+    },
+
+    archiveAccount: async (id, replacementDefaultAccountId) => {
+      const updated = await repositories.accounts.archive(id, replacementDefaultAccountId);
+      const [accounts, pendingOutboxCount] = await Promise.all([
+        repositories.accounts.getAll({ includeArchived: true }),
+        repositories.sync.getPendingOutboxCount(),
+      ]);
+      set({ accounts, pendingOutboxCount });
+      scheduleBackgroundSync();
+      return updated;
+    },
+
+    restoreAccount: async (id) => {
+      const updated = await repositories.accounts.restore(id);
+      const [accounts, pendingOutboxCount] = await Promise.all([
+        repositories.accounts.getAll({ includeArchived: true }),
+        repositories.sync.getPendingOutboxCount(),
+      ]);
+      set({ accounts, pendingOutboxCount });
+      scheduleBackgroundSync();
+      return updated;
+    },
+
+    deleteAccount: async (id) => {
+      await repositories.accounts.delete(id);
+      const [accounts, pendingOutboxCount] = await Promise.all([
+        repositories.accounts.getAll({ includeArchived: true }),
+        repositories.sync.getPendingOutboxCount(),
+      ]);
+      set({ accounts, pendingOutboxCount });
+      scheduleBackgroundSync();
+    },
+
+    createTransaction: async (input) => {
+      const created = await repositories.transactions.create(input);
+      const [transactions, accounts, savingsPotOperations, savingsPots, pendingOutboxCount] =
+        await Promise.all([
+          repositories.transactions.getAll(),
+          repositories.accounts.getAll({ includeArchived: true }),
+          repositories.savingsPots.getAllOperations(),
+          repositories.savingsPots.getAllPots({ includeArchived: true }),
+          repositories.sync.getPendingOutboxCount(),
+        ]);
+
+      let nextLastUsedMap = get().lastUsedAccountByTypeCurrency;
+      if (created.accountId) {
+        const usedAccount = accounts.find((acc) => acc.id === created.accountId);
+        if (usedAccount && !usedAccount.isArchived) {
+          const prefKey = buildAccountPreferenceKey(created.type, created.currencyCode);
+          nextLastUsedMap = {
+            ...nextLastUsedMap,
+            [prefKey]: created.accountId,
+          };
+          try {
+            await AsyncStorage.setItem(
+              LAST_USED_ACCOUNT_BY_TYPE_CURRENCY_KEY,
+              JSON.stringify(nextLastUsedMap),
+            );
+          } catch {
+            // Non-fatal preference persistence failure
+          }
+        }
+      }
+
+      set({
+        transactions,
+        accounts,
+        savingsPotOperations,
+        savingsPots,
+        pendingOutboxCount,
+        lastUsedAccountByTypeCurrency: nextLastUsedMap,
+      });
 
       void trackAnalyticsEvent('transaction_created', {
         tx_type: created.type,
@@ -582,23 +766,156 @@ export const useAppStore = create<AppStoreState>((set, get) => {
 
     updateTransaction: async (id, input) => {
       const updated = await repositories.transactions.update(id, input);
-      const [transactions, pendingOutboxCount] = await Promise.all([
-        repositories.transactions.getAll(),
-        repositories.sync.getPendingOutboxCount(),
-      ]);
-      set({ transactions, pendingOutboxCount });
+      const [transactions, accounts, savingsPotOperations, savingsPots, pendingOutboxCount] =
+        await Promise.all([
+          repositories.transactions.getAll(),
+          repositories.accounts.getAll({ includeArchived: true }),
+          repositories.savingsPots.getAllOperations(),
+          repositories.savingsPots.getAllPots({ includeArchived: true }),
+          repositories.sync.getPendingOutboxCount(),
+        ]);
+      set({ transactions, accounts, savingsPotOperations, savingsPots, pendingOutboxCount });
       scheduleBackgroundSync();
       return updated;
     },
 
     deleteTransaction: async (id) => {
       await repositories.transactions.delete(id);
-      const [transactions, pendingOutboxCount] = await Promise.all([
-        repositories.transactions.getAll(),
+      const [transactions, accounts, savingsPotOperations, savingsPots, pendingOutboxCount] =
+        await Promise.all([
+          repositories.transactions.getAll(),
+          repositories.accounts.getAll({ includeArchived: true }),
+          repositories.savingsPots.getAllOperations(),
+          repositories.savingsPots.getAllPots({ includeArchived: true }),
+          repositories.sync.getPendingOutboxCount(),
+        ]);
+      set({ transactions, accounts, savingsPotOperations, savingsPots, pendingOutboxCount });
+      scheduleBackgroundSync();
+    },
+
+    createTransfer: async (input) => {
+      const created = await repositories.transfers.create(input);
+      const [transfers, accounts, pendingOutboxCount] = await Promise.all([
+        repositories.transfers.getAll(),
+        repositories.accounts.getAll({ includeArchived: true }),
         repositories.sync.getPendingOutboxCount(),
       ]);
-      set({ transactions, pendingOutboxCount });
+      set({ transfers, accounts, pendingOutboxCount });
       scheduleBackgroundSync();
+      return created;
+    },
+
+    updateTransfer: async (id, input) => {
+      const updated = await repositories.transfers.update(id, input);
+      const [transfers, accounts, pendingOutboxCount] = await Promise.all([
+        repositories.transfers.getAll(),
+        repositories.accounts.getAll({ includeArchived: true }),
+        repositories.sync.getPendingOutboxCount(),
+      ]);
+      set({ transfers, accounts, pendingOutboxCount });
+      scheduleBackgroundSync();
+      return updated;
+    },
+
+    deleteTransfer: async (id) => {
+      await repositories.transfers.delete(id);
+      const [transfers, accounts, pendingOutboxCount] = await Promise.all([
+        repositories.transfers.getAll(),
+        repositories.accounts.getAll({ includeArchived: true }),
+        repositories.sync.getPendingOutboxCount(),
+      ]);
+      set({ transfers, accounts, pendingOutboxCount });
+      scheduleBackgroundSync();
+    },
+
+    createSavingsPot: async (input) => {
+      const created = await repositories.savingsPots.createPot(input);
+      const [savingsPots, pendingOutboxCount] = await Promise.all([
+        repositories.savingsPots.getAllPots({ includeArchived: true }),
+        repositories.sync.getPendingOutboxCount(),
+      ]);
+      set({ savingsPots, pendingOutboxCount });
+      scheduleBackgroundSync();
+      return created;
+    },
+
+    updateSavingsPot: async (id, input) => {
+      const updated = await repositories.savingsPots.updatePot(id, input);
+      const [savingsPots, pendingOutboxCount] = await Promise.all([
+        repositories.savingsPots.getAllPots({ includeArchived: true }),
+        repositories.sync.getPendingOutboxCount(),
+      ]);
+      set({ savingsPots, pendingOutboxCount });
+      scheduleBackgroundSync();
+      return updated;
+    },
+
+    archiveSavingsPot: async (id) => {
+      const updated = await repositories.savingsPots.archivePot(id);
+      const [savingsPots, pendingOutboxCount] = await Promise.all([
+        repositories.savingsPots.getAllPots({ includeArchived: true }),
+        repositories.sync.getPendingOutboxCount(),
+      ]);
+      set({ savingsPots, pendingOutboxCount });
+      scheduleBackgroundSync();
+      return updated;
+    },
+
+    restoreSavingsPot: async (id) => {
+      const updated = await repositories.savingsPots.restorePot(id);
+      const [savingsPots, pendingOutboxCount] = await Promise.all([
+        repositories.savingsPots.getAllPots({ includeArchived: true }),
+        repositories.sync.getPendingOutboxCount(),
+      ]);
+      set({ savingsPots, pendingOutboxCount });
+      scheduleBackgroundSync();
+      return updated;
+    },
+
+    deleteSavingsPot: async (id) => {
+      await repositories.savingsPots.deletePot(id);
+      const [savingsPots, pendingOutboxCount] = await Promise.all([
+        repositories.savingsPots.getAllPots({ includeArchived: true }),
+        repositories.sync.getPendingOutboxCount(),
+      ]);
+      set({ savingsPots, pendingOutboxCount });
+      scheduleBackgroundSync();
+    },
+
+    allocateToPot: async (input) => {
+      const created = await repositories.savingsPots.allocate(input);
+      const [savingsPotOperations, savingsPots, pendingOutboxCount] = await Promise.all([
+        repositories.savingsPots.getAllOperations(),
+        repositories.savingsPots.getAllPots({ includeArchived: true }),
+        repositories.sync.getPendingOutboxCount(),
+      ]);
+      set({ savingsPotOperations, savingsPots, pendingOutboxCount });
+      scheduleBackgroundSync();
+      return created;
+    },
+
+    releaseFromPot: async (input) => {
+      const created = await repositories.savingsPots.release(input);
+      const [savingsPotOperations, savingsPots, pendingOutboxCount] = await Promise.all([
+        repositories.savingsPots.getAllOperations(),
+        repositories.savingsPots.getAllPots({ includeArchived: true }),
+        repositories.sync.getPendingOutboxCount(),
+      ]);
+      set({ savingsPotOperations, savingsPots, pendingOutboxCount });
+      scheduleBackgroundSync();
+      return created;
+    },
+
+    transferBetweenPots: async (input) => {
+      const created = await repositories.savingsPots.transferBetweenPots(input);
+      const [savingsPotOperations, savingsPots, pendingOutboxCount] = await Promise.all([
+        repositories.savingsPots.getAllOperations(),
+        repositories.savingsPots.getAllPots({ includeArchived: true }),
+        repositories.sync.getPendingOutboxCount(),
+      ]);
+      set({ savingsPotOperations, savingsPots, pendingOutboxCount });
+      scheduleBackgroundSync();
+      return created;
     },
 
     createCategory: async (input) => {
@@ -743,8 +1060,31 @@ export const useAppStore = create<AppStoreState>((set, get) => {
     },
 
     restoreBackup: async (payload, mode) => {
+      const prevState = get();
+      const previousImagePaths =
+        mode === 'replace'
+          ? [
+              prevState.settings.profileAvatar,
+              ...prevState.categories.map((c) => c.imageUri),
+              ...prevState.paymentMethods.map((pm) => pm.imageUri),
+            ].filter((p): p is string => Boolean(p))
+          : [];
       const materialized = materializeBackupMediaAssets(payload);
       const result = await repositories.backup.restoreFromBackup(materialized, mode);
+      if (mode === 'replace' && previousImagePaths.length > 0) {
+        const nextImagePaths = new Set<string>(
+          [
+            materialized.settings.profileAvatar,
+            ...materialized.categories.map((c) => c.imageUri),
+            ...(materialized.paymentMethods ?? []).map((pm) => pm.imageUri),
+          ].filter((p): p is string => Boolean(p)),
+        );
+        for (const oldPath of previousImagePaths) {
+          if (!nextImagePaths.has(oldPath)) {
+            deleteStoredImage(oldPath);
+          }
+        }
+      }
       await repositories.notifications.create({
         type: 'backup',
         title: 'Backup restored',
@@ -766,6 +1106,7 @@ export const useAppStore = create<AppStoreState>((set, get) => {
           await Promise.all([
             AsyncStorage.removeItem(HOME_SIGNIN_REMINDER_DISMISSED_KEY),
             AsyncStorage.removeItem(TRANSACTIONS_SIGNIN_REMINDER_DISMISSED_KEY),
+            AsyncStorage.removeItem(LAST_USED_ACCOUNT_BY_TYPE_CURRENCY_KEY),
           ]);
         } catch {
           // Non-fatal
@@ -777,16 +1118,24 @@ export const useAppStore = create<AppStoreState>((set, get) => {
           openingBalanceCurrencyCode: detectedCurrency,
           currencyInitialized: true,
         });
-        snapshot = { ...snapshot, settings: updatedSettings };
+        await repositories.accounts.setupOnboardingAccount({
+          currencyCode: detectedCurrency,
+        });
+        const refreshedAccounts = await repositories.accounts.getAll({
+          includeArchived: true,
+        });
+        snapshot = { ...snapshot, settings: updatedSettings, accounts: refreshedAccounts };
 
         set({
           ...snapshot,
           transactionDraft: null,
           onboardingCurrencyCode: null,
+          accountDraftCurrency: null,
           openingBalanceDraft: null,
           transactionFilters: createDefaultTransactionFilters(),
           homeSignInReminderDismissed: false,
           transactionsSignInReminderDismissed: false,
+          lastUsedAccountByTypeCurrency: {},
           isLoading: false,
         });
       } catch {
@@ -947,6 +1296,11 @@ export const useAppStore = create<AppStoreState>((set, get) => {
           await repositories.notifications.create(notifDecision);
         }
 
+        try {
+          await AsyncStorage.removeItem(LAST_USED_ACCOUNT_BY_TYPE_CURRENCY_KEY);
+        } catch {
+          // Non-fatal
+        }
         const [snapshot, entitlement] = await Promise.all([
           loadSnapshot(),
           refreshUserEntitlement(conflict.newProfile.userId),
@@ -956,6 +1310,7 @@ export const useAppStore = create<AppStoreState>((set, get) => {
           entitlement,
           authUser: conflict.newProfile,
           accountSwitchConflict: null,
+          lastUsedAccountByTypeCurrency: {},
         });
       } finally {
         set({ authBusy: false });
@@ -1062,6 +1417,7 @@ export const useAppStore = create<AppStoreState>((set, get) => {
           await Promise.all([
             AsyncStorage.removeItem(HOME_SIGNIN_REMINDER_DISMISSED_KEY),
             AsyncStorage.removeItem(TRANSACTIONS_SIGNIN_REMINDER_DISMISSED_KEY),
+            AsyncStorage.removeItem(LAST_USED_ACCOUNT_BY_TYPE_CURRENCY_KEY),
           ]);
         } catch {
           // Non-fatal
@@ -1074,7 +1430,13 @@ export const useAppStore = create<AppStoreState>((set, get) => {
           openingBalanceCurrencyCode: detectedCurrency,
           currencyInitialized: true,
         });
-        snapshot = { ...snapshot, settings: updatedSettings };
+        await repositories.accounts.setupOnboardingAccount({
+          currencyCode: detectedCurrency,
+        });
+        const refreshedAccounts = await repositories.accounts.getAll({
+          includeArchived: true,
+        });
+        snapshot = { ...snapshot, settings: updatedSettings, accounts: refreshedAccounts };
 
         set({
           ...snapshot,
@@ -1083,10 +1445,12 @@ export const useAppStore = create<AppStoreState>((set, get) => {
           entitlement: DEFAULT_FREE_ENTITLEMENT,
           transactionDraft: null,
           onboardingCurrencyCode: null,
+          accountDraftCurrency: null,
           openingBalanceDraft: null,
           transactionFilters: createDefaultTransactionFilters(),
           homeSignInReminderDismissed: false,
           transactionsSignInReminderDismissed: false,
+          lastUsedAccountByTypeCurrency: {},
         });
       } finally {
         set({ authBusy: false });

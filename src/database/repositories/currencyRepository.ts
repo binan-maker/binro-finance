@@ -3,6 +3,7 @@ import type { SqlDatabaseAdapter } from '@/database/driver';
 import type { CurrencyCatalogRow, ICurrencyRepository } from '@/types/database';
 
 import { mapCurrencyCatalogRow } from './mappers';
+import { runInSerializedTransaction } from './writeLock';
 
 export class SQLiteCurrencyRepository implements ICurrencyRepository {
   constructor(private readonly getDb: () => Promise<SqlDatabaseAdapter>) {}
@@ -20,7 +21,7 @@ export class SQLiteCurrencyRepository implements ICurrencyRepository {
     const db = await this.getDb();
     const now = new Date().toISOString();
 
-    await db.withTransactionAsync(async () => {
+    await runInSerializedTransaction(db, async () => {
       for (const curr of currencies) {
         await db.runAsync(
           `INSERT INTO currency_catalog (code, name, symbol, minor_units, updated_at)

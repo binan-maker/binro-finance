@@ -4,13 +4,17 @@ import { CategoryIcon } from '@/components/common';
 import type { CurrencyConfig } from '@/constants/currencies';
 import { Radius, Spacing } from '@/constants/theme';
 import { useTheme } from '@/hooks/use-theme';
-import type { Category, Transaction } from '@/types/models';
+import type { Account, Category, Transaction } from '@/types/models';
+import { resolveTransactionAccountDisplay } from '@/utils/accountSelection';
 import { formatTimeForDisplay } from '@/utils/date';
 import { formatMoney } from '@/utils/money';
 
 interface TransactionRowItemProps {
   transaction: Transaction;
   category?: Category;
+  account?: Account | null;
+  potName?: string | null;
+  showAccountLabel?: boolean;
   catalog?: readonly CurrencyConfig[];
   subtitle?: string;
   onPress: () => void;
@@ -19,6 +23,9 @@ interface TransactionRowItemProps {
 export function TransactionRowItem({
   transaction,
   category,
+  account,
+  potName,
+  showAccountLabel = false,
   catalog,
   subtitle,
   onPress,
@@ -27,7 +34,17 @@ export function TransactionRowItem({
   const isIncome = transaction.type === 'income';
   const amountColor = isIncome ? theme.income : theme.expense;
   const signedAmount = isIncome ? transaction.amountMinor : -transaction.amountMinor;
-  const subtitleText = subtitle ?? formatTimeForDisplay(transaction.createdAt);
+  const baseSubtitle = subtitle ?? formatTimeForDisplay(transaction.createdAt);
+  const accountDisplay = showAccountLabel
+    ? resolveTransactionAccountDisplay(transaction.accountId, account)
+    : null;
+  const subtitleText = [
+    accountDisplay ? accountDisplay.displayName : null,
+    potName ? `Pot: ${potName}` : null,
+    baseSubtitle || null,
+  ]
+    .filter(Boolean)
+    .join(' · ');
 
   return (
     <Pressable

@@ -10,6 +10,7 @@ import {
   markLocalMediaPendingDelete,
   trackLocalMediaPendingUpload,
 } from './syncRepository';
+import { runInSerializedTransaction } from './writeLock';
 
 export class SQLiteSettingsRepository implements ISettingsRepository {
   constructor(private readonly getDb: () => Promise<SqlDatabaseAdapter>) {}
@@ -134,7 +135,7 @@ export class SQLiteSettingsRepository implements ISettingsRepository {
       input.showHomeBudgetShortcut !== undefined;
 
     const db = await this.getDb();
-    await db.withTransactionAsync(async () => {
+    await runInSerializedTransaction(db, async () => {
       await db.runAsync(
         `UPDATE app_settings
          SET currency_code = ?,

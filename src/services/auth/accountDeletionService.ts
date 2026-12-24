@@ -6,9 +6,13 @@ const MEDIA_BUCKET = 'binro-media';
 const USER_MEDIA_FOLDERS = ['profile', 'categories', 'payment_methods'] as const;
 
 const USER_OWNED_TABLES_DELETE_ORDER = [
+  'savings_pot_operations',
+  'savings_pots',
   'transaction_tags',
   'budgets',
+  'transfers',
   'transactions',
+  'accounts',
   'tags',
   'categories',
   'payment_methods',
@@ -26,6 +30,23 @@ function isMissingRpcFunctionError(message: string): boolean {
   );
 }
 
+function isMissingOptionalAccountsTableError(table: string, message: string): boolean {
+  if (
+    table !== 'accounts' &&
+    table !== 'transfers' &&
+    table !== 'savings_pots' &&
+    table !== 'savings_pot_operations'
+  ) {
+    return false;
+  }
+  const lower = message.toLowerCase();
+  return (
+    lower.includes('does not exist') ||
+    lower.includes('could not find the table') ||
+    lower.includes('pgrst205')
+  );
+}
+
 async function deleteUserMediaObjects(userId: string): Promise<void> {
   const supabase = getSupabaseClient();
   if (!supabase) return;
@@ -33,7 +54,7 @@ async function deleteUserMediaObjects(userId: string): Promise<void> {
   const bucket = supabase.storage.from(MEDIA_BUCKET) as unknown as {
     list?: (
       path?: string,
-      options?: { limit?: number },
+      options?: { limit?: number; offset?: number },
     ) => Promise<{ data: { name: string }[] | null; error: { message: string } | null }>;
     remove?: (paths: string[]) => Promise<{ error: { message: string } | null }>;
   };
@@ -42,17 +63,25 @@ async function deleteUserMediaObjects(userId: string): Promise<void> {
     return;
   }
 
+  const PAGE_SIZE = 100;
+  const MAX_PAGES = 20;
+
   for (const folder of USER_MEDIA_FOLDERS) {
     const prefix = `${userId}/${folder}`;
     try {
-      const { data, error } = await bucket.list(prefix, { limit: 100 });
-      if (error || !data || data.length === 0) continue;
-      const paths = data
-        .map((item) => item?.name)
-        .filter((name): name is string => Boolean(name && name.trim()))
-        .map((name) => `${prefix}/${name}`);
-      if (paths.length > 0) {
-        await bucket.remove(paths);
+      let offset = 0;
+      for (let page = 0; page < MAX_PAGES; page += 1) {
+        const { data, error } = await bucket.list(prefix, { limit: PAGE_SIZE, offset });
+        if (error || !data || data.length === 0) break;
+        const paths = data
+          .map((item) => item?.name)
+          .filter((name): name is string => Boolean(name && name.trim()))
+          .map((name) => `${prefix}/${name}`);
+        if (paths.length > 0) {
+          await bucket.remove(paths);
+        }
+        if (data.length < PAGE_SIZE) break;
+        offset += PAGE_SIZE;
       }
     } catch {
       // Best-effort storage cleanup before account deletion
@@ -76,7 +105,7 @@ async function deleteUserRowsViaRlsFallback(userId: string): Promise<void> {
       continue;
     }
     const { error } = await query.delete().eq('user_id', userId);
-    if (error) {
+    if (error && !isMissingOptionalAccountsTableError(table, error.message ?? '')) {
       throw new Error(error.message || `Failed to delete remote ${table}.`);
     }
   }

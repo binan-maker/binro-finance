@@ -1,6 +1,6 @@
 import { useLocalSearchParams, useRouter } from 'expo-router';
 import { useEffect, useState } from 'react';
-import { StyleSheet, Text, View } from 'react-native';
+import { Pressable, StyleSheet, Text, View } from 'react-native';
 import { SafeAreaView } from 'react-native-safe-area-context';
 
 import {
@@ -20,9 +20,11 @@ import {
 import { Radius, Spacing } from '@/constants/theme';
 import { repositories } from '@/database/repositories';
 import { useTheme } from '@/hooks/use-theme';
+import { getExpenseSpendOperationForTransaction } from '@/services/calculations/financialCalculations';
 import { useAppStore } from '@/store/app-store';
 import type { Transaction } from '@/types/models';
 import { formatDateForDisplay, formatDateTimeForDisplay } from '@/utils/date';
+import { resolveTransactionAccountDisplay } from '@/utils/accountSelection';
 import { formatMoney } from '@/utils/money';
 
 export default function TransactionDetailsScreen() {
@@ -31,11 +33,15 @@ export default function TransactionDetailsScreen() {
   const { id } = useLocalSearchParams<{ id: string }>();
 
   const settings = useAppStore((s) => s.settings);
+  const accounts = useAppStore((s) => s.accounts);
+  const lastUsedAccountByTypeCurrency = useAppStore((s) => s.lastUsedAccountByTypeCurrency);
   const categories = useAppStore((s) => s.categories);
   const tags = useAppStore((s) => s.tags);
   const paymentMethods = useAppStore((s) => s.paymentMethods);
   const currencies = useAppStore((s) => s.currencies);
   const transactions = useAppStore((s) => s.transactions);
+  const savingsPots = useAppStore((s) => s.savingsPots);
+  const savingsPotOperations = useAppStore((s) => s.savingsPotOperations);
   const updateTransaction = useAppStore((s) => s.updateTransaction);
   const deleteTransaction = useAppStore((s) => s.deleteTransaction);
   const createTag = useAppStore((s) => s.createTag);
@@ -107,6 +113,18 @@ export default function TransactionDetailsScreen() {
   const category = loadedTx.categoryId
     ? categories.find((c) => c.id === loadedTx.categoryId)
     : undefined;
+  const linkedAccount = loadedTx.accountId
+    ? (accounts.find((a) => a.id === loadedTx.accountId) ?? null)
+    : null;
+  const accountDisplay = resolveTransactionAccountDisplay(loadedTx.accountId, linkedAccount);
+  const linkedSpendOp =
+    loadedTx.type === 'expense'
+      ? getExpenseSpendOperationForTransaction(loadedTx.id, savingsPotOperations)
+      : null;
+  const linkedPotId = loadedTx.savingsPotId ?? linkedSpendOp?.sourcePotId ?? null;
+  const linkedPot = linkedPotId
+    ? (savingsPots.find((p) => p.id === linkedPotId) ?? null)
+    : null;
   const attachedTags = tags.filter((t) => (loadedTx.tagIds ?? []).includes(t.id));
   const isIncome = loadedTx.type === 'income';
   const signedAmount = isIncome ? loadedTx.amountMinor : -loadedTx.amountMinor;
@@ -162,6 +180,8 @@ export default function TransactionDetailsScreen() {
           transactionId={loadedTx.id}
           defaultCurrencyCode={loadedTx.currencyCode}
           dateFormat={settings.dateFormat}
+          accounts={accounts}
+          lastUsedAccountByTypeCurrency={lastUsedAccountByTypeCurrency}
           categories={categories}
           tags={tags}
           paymentMethods={paymentMethods}
@@ -172,6 +192,8 @@ export default function TransactionDetailsScreen() {
             title: loadedTx.title,
             amountMinor: loadedTx.amountMinor,
             currencyCode: loadedTx.currencyCode,
+            accountId: loadedTx.accountId ?? null,
+            savingsPotId: linkedPotId,
             categoryId: loadedTx.categoryId,
             paymentMethodId: loadedTx.paymentMethodId,
             paymentMethod: loadedTx.paymentMethod,
@@ -269,6 +291,34 @@ export default function TransactionDetailsScreen() {
         />
         <View style={[styles.divider, { backgroundColor: theme.border }]} />
         <DetailRow label="Currency" value={loadedTx.currencyCode} />
+        <View style={[styles.divider, { backgroundColor: theme.border }]} />
+        <DetailRow label="Account" value={accountDisplay.detailLabel} />
+        {linkedPot ? (
+          <>
+            <View style={[styles.divider, { backgroundColor: theme.border }]} />
+            <Pressable
+              onPress={() => router.push(`/pots/${linkedPot.id}`)}
+              accessibilityRole="button"
+              style={styles.detailRow}>
+              <Text style={[styles.detailLabel, { color: theme.textSecondary }]}>
+                Paid from Pot
+              </Text>
+              <Text style={[styles.detailValue, { color: theme.primary }]}>
+                {linkedPot.name}
+                {linkedPot.isArchived ? ' (Archived)' : ''}
+              </Text>
+            </Pressable>
+            <View style={[styles.divider, { backgroundColor: theme.border }]} />
+            <DetailRow
+              label="Pot Amount Consumed"
+              value={formatMoney(
+                linkedSpendOp?.amountMinor ?? loadedTx.amountMinor,
+                loadedTx.currencyCode,
+                { catalog: currencies },
+              )}
+            />
+          </>
+        ) : null}
         <View style={[styles.divider, { backgroundColor: theme.border }]} />
         <DetailRow label="Payment Method" value={loadedTx.paymentMethod} />
 

@@ -124,11 +124,15 @@ const remoteState: MockRemoteState = {
   tables: {
     profiles: [],
     user_settings: [],
+    accounts: [],
     categories: [],
     payment_methods: [],
     tags: [],
     budgets: [],
     transactions: [],
+    transfers: [],
+    savings_pots: [],
+    savings_pot_operations: [],
     transaction_tags: [],
     analytics_events: [],
     user_entitlements: [],
@@ -377,17 +381,124 @@ function createMockSupabaseClient() {
           const conflictKeys = getConflictKeys(table);
           const serverStamp = new Date().toISOString();
 
+          const nextRows = tableRows.map((row) => ({ ...row }));
           for (const item of items) {
-            const idx = tableRows.findIndex((existing) =>
+            if (table === 'accounts') {
+              if (item.type === 'credit_card' && item.is_default === true) {
+                return {
+                  data: null,
+                  error: {
+                    code: '23514',
+                    message:
+                      'new row for relation "accounts" violates check constraint "chk_accounts_no_credit_card_default"',
+                  },
+                };
+              }
+            }
+
+            const idx = nextRows.findIndex((existing) =>
               conflictKeys.every((k) => existing[k] === item[k]),
             );
-            const stored = { ...item, server_updated_at: serverStamp };
+            const stored: Record<string, unknown> = { ...item, server_updated_at: serverStamp };
             if (idx >= 0) {
-              tableRows[idx] = stored;
+              nextRows[idx] = stored;
             } else {
-              tableRows.push(stored);
+              nextRows.push(stored);
+            }
+
+            if (table === 'transactions' && idx >= 0) {
+              const oldRow = tableRows[idx];
+              const activePotSpend = (remoteState.tables.savings_pot_operations ?? []).find(
+                (op) =>
+                  op.user_id === stored.user_id &&
+                  op.transaction_id === stored.id &&
+                  op.operation_type === 'expense_spend' &&
+                  !op.deleted_at,
+              );
+              if (activePotSpend) {
+                if (stored.deleted_at) {
+                  return {
+                    data: null,
+                    error: {
+                      code: 'P0001',
+                      message:
+                        'Cannot soft-delete transaction while active pot spend operation exists (trg_transactions_pot_spend_guard)',
+                    },
+                  };
+                }
+                const targetAcc = (remoteState.tables.accounts ?? []).find(
+                  (a) => a.user_id === stored.user_id && a.id === stored.account_id,
+                );
+                if (
+                  stored.type !== 'expense' ||
+                  String(stored.currency_code ?? '').trim().toUpperCase() !==
+                    String(oldRow?.currency_code ?? '').trim().toUpperCase() ||
+                  !stored.account_id ||
+                  !targetAcc ||
+                  Boolean(targetAcc.deleted_at) ||
+                  targetAcc.type === 'credit_card'
+                ) {
+                  return {
+                    data: null,
+                    error: {
+                      code: 'P0001',
+                      message:
+                        'Transactions linked to an active savings pot spend must remain valid asset-backed expenses (trg_transactions_pot_spend_guard)',
+                    },
+                  };
+                }
+              }
+            }
+
+            if (
+              table === 'savings_pot_operations' &&
+              stored.operation_type === 'expense_spend' &&
+              stored.transaction_id &&
+              !stored.deleted_at
+            ) {
+              const dupTxSpend = nextRows.find(
+                (other) =>
+                  other.user_id === stored.user_id &&
+                  other.id !== stored.id &&
+                  other.transaction_id === stored.transaction_id &&
+                  !other.deleted_at,
+              );
+              if (dupTxSpend) {
+                return {
+                  data: null,
+                  error: {
+                    code: '23505',
+                    message:
+                      'duplicate key value violates unique constraint "idx_savings_pot_ops_user_unique_active_tx"',
+                  },
+                };
+              }
+            }
+
+            if (table === 'accounts' && stored.is_default === true && !stored.deleted_at) {
+              const cur = String(stored.currency_code ?? '').trim().toUpperCase();
+              const dup = nextRows.find(
+                (other) =>
+                  other.user_id === stored.user_id &&
+                  other.id !== stored.id &&
+                  other.is_default === true &&
+                  !other.deleted_at &&
+                  String(other.currency_code ?? '').trim().toUpperCase() === cur,
+              );
+              if (dup) {
+                return {
+                  data: null,
+                  error: {
+                    code: '23505',
+                    message:
+                      'duplicate key value violates unique constraint "idx_accounts_user_unique_default_currency"',
+                  },
+                };
+              }
             }
           }
+
+          remoteState.tables[table] = nextRows;
           return { data: items, error: null };
         },
         then: (
@@ -635,6 +746,7 @@ const {
   linkLocalWorkspaceToUser,
   runSyncCycle,
   switchWorkspaceAccountAndSync,
+  waitForInFlightSync,
 } = await import('@/services/sync/syncEngine');
 const { repositories } = await import('@/database/repositories');
 const { useAppStore } = await import('@/store/app-store');
@@ -2310,25 +2422,31 @@ describe('Phase 8: V5 Sync, Auth, Media, Security, Privacy Analytics, Entitlemen
     });
     await useAppStore.getState().initializeApp();
 
-    // 1. Fresh install enters explicit opening balance
+    // 1. Fresh install enters explicit opening balance -> stored on default Cash account, not duplicated in settings
     await useAppStore.getState().completeOnboarding({
       currencyCode: 'INR',
       openingBalanceMinor: 25050,
     });
     let st = useAppStore.getState().settings;
+    let accts = useAppStore.getState().accounts;
     expect(st.onboardingCompleted).toBe(true);
     expect(st.currencyCode).toBe('INR');
-    expect(st.openingBalanceMinor).toBe(25050);
-    expect(st.openingBalanceCurrencyCode).toBe('INR');
+    expect(st.openingBalanceMinor).toBe(0);
+    const inrCash = accts.find((a) => a.currencyCode === 'INR' && a.isDefault);
+    expect(inrCash?.type).toBe('cash');
+    expect(inrCash?.openingBalanceMinor).toBe(25050);
 
-    // 2. Skipping or omitting openingBalanceMinor preserves existing balance & currency
+    // 2. Skipping or omitting openingBalanceMinor activates EUR default Cash account while preserving existing INR balance
     await useAppStore.getState().completeOnboarding({
       currencyCode: 'EUR',
     });
     st = useAppStore.getState().settings;
+    accts = useAppStore.getState().accounts;
     expect(st.currencyCode).toBe('EUR');
-    expect(st.openingBalanceMinor).toBe(25050);
-    expect(st.openingBalanceCurrencyCode).toBe('INR');
+    expect(st.openingBalanceMinor).toBe(0);
+    expect(accts.find((a) => a.currencyCode === 'INR')?.openingBalanceMinor).toBe(25050);
+    const eurCash = accts.find((a) => a.currencyCode === 'EUR' && a.isDefault);
+    expect(eurCash?.openingBalanceMinor).toBe(0);
   });
 
   test('Transactions inline sign-in reminder respects threshold (>= 6), placement after 5th tx, sign-in hiding, and dismissal persistence', async () => {
@@ -2443,8 +2561,1287 @@ describe('Phase 8: V5 Sync, Auth, Media, Security, Privacy Analytics, Entitlemen
     expect(useAppStore.getState().homeSignInReminderDismissed).toBe(false);
     expect(useAppStore.getState().transactionsSignInReminderDismissed).toBe(false);
   });
+
+  test('Stage 1 Accounts: syncEngine pushes accounts before transactions, pulls accounts, isolates users, and deleteAccountAndData wipes accounts', async () => {
+    const prevUrl = process.env.EXPO_PUBLIC_SUPABASE_URL;
+    const prevKey = process.env.EXPO_PUBLIC_SUPABASE_PUBLISHABLE_KEY;
+    const prevGoogle = process.env.EXPO_PUBLIC_GOOGLE_WEB_CLIENT_ID;
+    process.env.EXPO_PUBLIC_SUPABASE_URL = 'https://abcxyz.supabase.co';
+    process.env.EXPO_PUBLIC_SUPABASE_PUBLISHABLE_KEY = 'sb_publishable_real_12345';
+    process.env.EXPO_PUBLIC_GOOGLE_WEB_CLIENT_ID = '123456-abc.apps.googleusercontent.com';
+
+    try {
+      useAppStore.setState({
+        isInitialized: false,
+        isLoading: false,
+        authUser: null,
+        authBusy: false,
+        accountSwitchConflict: null,
+      });
+      await useAppStore.getState().initializeApp();
+
+      // Create bank & credit card accounts locally and verify currency immutability in store
+      const bank = await useAppStore.getState().createAccount({
+        name: 'ICICI Savings',
+        type: 'bank',
+        isSavingsAccount: true,
+        currencyCode: 'INR',
+        openingBalanceMinor: 50000,
+      });
+      const card = await useAppStore.getState().createAccount({
+        name: 'Sapphiro',
+        type: 'credit_card',
+        currencyCode: 'INR',
+        openingDebtMinor: 12000,
+        creditLimitMinor: 400000,
+      });
+      let currencyUpdateThrew = false;
+      try {
+        await useAppStore.getState().updateAccount(bank.id, { currencyCode: 'USD' });
+      } catch {
+        currencyUpdateThrew = true;
+      }
+      expect(currencyUpdateThrew).toBe(true);
+
+      // Create transaction via V1 form path (no explicit accountId -> auto assigns default Cash INR account)
+      const tx = await useAppStore.getState().createTransaction({
+        type: 'expense',
+        title: 'Dinner',
+        amountMinor: 2500,
+        currencyCode: 'INR',
+        categoryId: 'cat-exp-food',
+        categoryNameSnapshot: 'Food & Drink',
+        paymentMethodId: 'pm-cash',
+        paymentMethod: 'Cash',
+        transactionDate: '2026-11-28',
+      });
+      expect(tx.accountId).toBe('acc-default-inr');
+
+      // Sign in as User A -> pushes accounts & transactions to remote
+      const validJwt = createUnsignedTestJwt({
+        sub: 'g-s1-a',
+        email: 'stage1a@example.com',
+      });
+      remoteState.signInWithIdTokenHandler = async () => {
+        const user = {
+          id: 'user-stage1-a',
+          email: 'stage1a@example.com',
+          created_at: '2026-01-01T00:00:00.000Z',
+          last_sign_in_at: '2026-11-28T00:00:00.000Z',
+          user_metadata: { full_name: 'Stage1 A' },
+        };
+        return {
+          data: { user, session: { access_token: 'tok-s1-a', user } },
+          error: null,
+        };
+      };
+      mockGoogleSignInBehavior = async () => ({
+        type: 'success',
+        data: {
+          idToken: validJwt,
+          user: { id: 'g-s1-a', email: 'stage1a@example.com', name: 'Stage1 A', photo: null },
+        },
+      });
+
+      const signInResult = await useAppStore.getState().signInWithGoogle();
+      expect(signInResult.status).toBe('success');
+      expect(remoteState.tables.accounts.some((r) => r.id === bank.id)).toBe(true);
+      expect(remoteState.tables.accounts.some((r) => r.id === card.id)).toBe(true);
+      const remoteTx = remoteState.tables.transactions.find((r) => r.id === tx.id);
+      expect(remoteTx?.account_id).toBe('acc-default-inr');
+
+      // Delete account via RLS fallback path -> verify remote accounts cleared & local accounts wiped
+      remoteState.simulateMissingDeleteRpc = true;
+      await useAppStore.getState().deleteAccountAndData();
+      expect(
+        remoteState.tables.accounts.filter((r) => r.user_id === 'user-stage1-a').length,
+      ).toBe(0);
+      expect(useAppStore.getState().accounts.length).toBe(1);
+      expect(useAppStore.getState().accounts[0].isDefault).toBe(true);
+    } finally {
+      process.env.EXPO_PUBLIC_SUPABASE_URL = prevUrl;
+      process.env.EXPO_PUBLIC_SUPABASE_PUBLISHABLE_KEY = prevKey;
+      process.env.EXPO_PUBLIC_GOOGLE_WEB_CLIENT_ID = prevGoogle;
+    }
+  });
+
+  test('Stage 1.2: syncEngine resolves concurrent multi-device default account 23505 conflicts in both remoteWins and localWins directions', async () => {
+    const prevUrl = process.env.EXPO_PUBLIC_SUPABASE_URL;
+    const prevKey = process.env.EXPO_PUBLIC_SUPABASE_PUBLISHABLE_KEY;
+    const prevGoogle = process.env.EXPO_PUBLIC_GOOGLE_WEB_CLIENT_ID;
+    process.env.EXPO_PUBLIC_SUPABASE_URL = 'https://abcxyz.supabase.co';
+    process.env.EXPO_PUBLIC_SUPABASE_PUBLISHABLE_KEY = 'sb_publishable_real_12345';
+    process.env.EXPO_PUBLIC_GOOGLE_WEB_CLIENT_ID = '123456-abc.apps.googleusercontent.com';
+
+    try {
+      useAppStore.setState({
+        isInitialized: false,
+        isLoading: false,
+        authUser: null,
+        authBusy: false,
+        accountSwitchConflict: null,
+      });
+      await useAppStore.getState().initializeApp();
+
+      // Case 1 (remoteWins): Device B already uploaded a NEWER default INR bank account
+      remoteState.tables.accounts.push({
+        user_id: 'user-conflict-1',
+        id: 'acc-remote-newer-default',
+        name: 'Device B Bank',
+        type: 'bank',
+        is_savings_account: false,
+        currency_code: 'INR',
+        opening_balance_minor: 25000,
+        opening_debt_minor: 0,
+        credit_limit_minor: null,
+        icon: null,
+        color: null,
+        include_in_net_worth: true,
+        is_default: true,
+        is_archived: false,
+        sort_order: 2,
+        deleted_at: null,
+        created_at: '2026-11-29T00:00:00.000Z',
+        updated_at: '2099-01-01T00:00:00.000Z',
+        server_updated_at: '2026-11-29T01:00:00.000Z',
+      });
+
+      const localCustomDefault = await useAppStore.getState().createAccount({
+        name: 'Device A Wallet',
+        type: 'wallet',
+        currencyCode: 'INR',
+        isDefault: true,
+      });
+
+      const validJwt = createUnsignedTestJwt({
+        sub: 'g-conflict-1',
+        email: 'conflict@example.com',
+      });
+      remoteState.signInWithIdTokenHandler = async () => {
+        const user = {
+          id: 'user-conflict-1',
+          email: 'conflict@example.com',
+          created_at: '2026-01-01T00:00:00.000Z',
+          last_sign_in_at: '2026-11-29T00:00:00.000Z',
+          user_metadata: { full_name: 'Conflict User' },
+        };
+        return {
+          data: { user, session: { access_token: 'tok-conflict-1', user } },
+          error: null,
+        };
+      };
+      mockGoogleSignInBehavior = async () => ({
+        type: 'success',
+        data: {
+          idToken: validJwt,
+          user: {
+            id: 'g-conflict-1',
+            email: 'conflict@example.com',
+            name: 'Conflict User',
+            photo: null,
+          },
+        },
+      });
+
+      const signInRes = await useAppStore.getState().signInWithGoogle();
+      expect(signInRes.status).toBe('success');
+
+      // Remote newer default wins and local device reflects exactly one INR default
+      const remoteDefaultsAfterCase1 = remoteState.tables.accounts.filter(
+        (r) => r.user_id === 'user-conflict-1' && r.is_default === true && !r.deleted_at,
+      );
+      expect(remoteDefaultsAfterCase1.length).toBe(1);
+      expect(remoteDefaultsAfterCase1[0].id).toBe('acc-remote-newer-default');
+
+      const localDefaultsAfterCase1 = useAppStore
+        .getState()
+        .accounts.filter((a) => a.currencyCode === 'INR' && a.isDefault);
+      expect(localDefaultsAfterCase1.length).toBe(1);
+      expect(localDefaultsAfterCase1[0].id).toBe('acc-remote-newer-default');
+      expect(
+        useAppStore.getState().accounts.find((a) => a.id === localCustomDefault.id)?.isDefault,
+      ).toBe(false);
+
+      // Case 2 (localWins): A remote USD default exists with an OLDER timestamp while Device A creates a newer USD default
+      remoteState.tables.accounts.push({
+        user_id: 'user-conflict-1',
+        id: 'acc-remote-older-usd',
+        name: 'Old USD Bank',
+        type: 'bank',
+        is_savings_account: false,
+        currency_code: 'USD',
+        opening_balance_minor: 10000,
+        opening_debt_minor: 0,
+        credit_limit_minor: null,
+        icon: null,
+        color: null,
+        include_in_net_worth: true,
+        is_default: true,
+        is_archived: false,
+        sort_order: 3,
+        deleted_at: null,
+        created_at: '2025-01-01T00:00:00.000Z',
+        updated_at: '2025-01-01T00:00:00.000Z',
+        server_updated_at: '2025-01-01T00:00:00.000Z',
+      });
+
+      const newerLocalUsdDefault = await useAppStore.getState().createAccount({
+        name: 'New Local USD Wallet',
+        type: 'wallet',
+        currencyCode: 'USD',
+        isDefault: true,
+      });
+      await useAppStore.getState().syncNow();
+
+      const remoteUsdDefaults = remoteState.tables.accounts.filter(
+        (r) =>
+          r.user_id === 'user-conflict-1' &&
+          r.currency_code === 'USD' &&
+          r.is_default === true &&
+          !r.deleted_at,
+      );
+      expect(remoteUsdDefaults.length).toBe(1);
+      expect(remoteUsdDefaults[0].id).toBe(newerLocalUsdDefault.id);
+      const demotedRemoteOldUsd = remoteState.tables.accounts.find(
+        (r) => r.id === 'acc-remote-older-usd',
+      );
+      expect(demotedRemoteOldUsd?.is_default).toBe(false);
+    } finally {
+      process.env.EXPO_PUBLIC_SUPABASE_URL = prevUrl;
+      process.env.EXPO_PUBLIC_SUPABASE_PUBLISHABLE_KEY = prevKey;
+      process.env.EXPO_PUBLIC_GOOGLE_WEB_CLIENT_ID = prevGoogle;
+    }
+  });
+
+  test('Stage 2 Store & Sync: persists last-used account per (type, currency), refreshes on deleteTransaction, and syncs account_id offline->online', async () => {
+    const prevUrl = process.env.EXPO_PUBLIC_SUPABASE_URL;
+    const prevKey = process.env.EXPO_PUBLIC_SUPABASE_PUBLISHABLE_KEY;
+    const prevGoogle = process.env.EXPO_PUBLIC_GOOGLE_WEB_CLIENT_ID;
+    process.env.EXPO_PUBLIC_SUPABASE_URL = 'https://abcxyz.supabase.co';
+    process.env.EXPO_PUBLIC_SUPABASE_PUBLISHABLE_KEY = 'sb_publishable_real_12345';
+    process.env.EXPO_PUBLIC_GOOGLE_WEB_CLIENT_ID = '123456-abc.apps.googleusercontent.com';
+
+    try {
+      const { summarizeCurrencyAccounts } = await import(
+        '@/services/calculations/financialCalculations'
+      );
+
+      useAppStore.setState({
+        isInitialized: false,
+        isLoading: false,
+        authUser: null,
+        authBusy: false,
+        accountSwitchConflict: null,
+        lastUsedAccountByTypeCurrency: {},
+      });
+      await useAppStore.getState().initializeApp();
+      const bank = await useAppStore.getState().createAccount({
+        name: 'SBI Bank',
+        type: 'bank',
+        currencyCode: 'INR',
+        openingBalanceMinor: 100000,
+      });
+      const card = await useAppStore.getState().createAccount({
+        name: 'Axis Card',
+        type: 'credit_card',
+        currencyCode: 'INR',
+        openingDebtMinor: 2000,
+        creditLimitMinor: 150000,
+      });
+
+      // Offline creation updates lastUsedAccountByTypeCurrency separately for income:INR and expense:INR
+      const incTx = await useAppStore.getState().createTransaction({
+        type: 'income',
+        title: 'Freelance Payout',
+        amountMinor: 50000,
+        currencyCode: 'INR',
+        accountId: bank.id,
+        requireExplicitAccount: true,
+        categoryId: 'cat-inc-freelance',
+        categoryNameSnapshot: 'Freelance',
+        paymentMethodId: 'pm-bank',
+        paymentMethod: 'Bank Transfer',
+        transactionDate: '2026-11-29',
+      });
+      const expTx = await useAppStore.getState().createTransaction({
+        type: 'expense',
+        title: 'Online Order',
+        amountMinor: 8000,
+        currencyCode: 'INR',
+        accountId: card.id,
+        requireExplicitAccount: true,
+        categoryId: 'cat-exp-shopping',
+        categoryNameSnapshot: 'Shopping',
+        paymentMethodId: 'pm-card',
+        paymentMethod: 'Card',
+        transactionDate: '2026-11-29',
+      });
+
+      expect(useAppStore.getState().lastUsedAccountByTypeCurrency).toEqual({
+        'income:INR': bank.id,
+        'expense:INR': card.id,
+      });
+
+      // Re-hydrating store restores persisted lastUsedAccountByTypeCurrency from AsyncStorage
+      useAppStore.setState({ lastUsedAccountByTypeCurrency: {}, isInitialized: false });
+      await useAppStore.getState().initializeApp();
+      expect(useAppStore.getState().lastUsedAccountByTypeCurrency).toEqual({
+        'income:INR': bank.id,
+        'expense:INR': card.id,
+      });
+
+      // Sign in and sync offline transactions with account_id to remote
+      const validJwt = createUnsignedTestJwt({
+        sub: 'g-s2-1',
+        email: 'stage2@example.com',
+      });
+      remoteState.signInWithIdTokenHandler = async () => {
+        const user = {
+          id: 'user-stage2-1',
+          email: 'stage2@example.com',
+          created_at: '2026-01-01T00:00:00.000Z',
+          last_sign_in_at: '2026-11-29T00:00:00.000Z',
+          user_metadata: { full_name: 'Stage2 User' },
+        };
+        return {
+          data: { user, session: { access_token: 'tok-s2', user } },
+          error: null,
+        };
+      };
+      mockGoogleSignInBehavior = async () => ({
+        type: 'success',
+        data: {
+          idToken: validJwt,
+          user: { id: 'g-s2-1', email: 'stage2@example.com', name: 'Stage2 User', photo: null },
+        },
+      });
+
+      const signInRes = await useAppStore.getState().signInWithGoogle();
+      expect(signInRes.status).toBe('success');
+
+      const remoteInc = remoteState.tables.transactions.find((r) => r.id === incTx.id);
+      const remoteExp = remoteState.tables.transactions.find((r) => r.id === expTx.id);
+      expect(remoteInc?.account_id).toBe(bank.id);
+      expect(remoteExp?.account_id).toBe(card.id);
+
+      // Delete expense transaction offline -> refreshes transactions, accounts, pendingOutboxCount & dashboard summary
+      mockNetOnline = false;
+      const beforeSummary = summarizeCurrencyAccounts(
+        useAppStore.getState().accounts,
+        useAppStore.getState().transactions,
+        'INR',
+      );
+      expect(beforeSummary.totalDebtMinor).toBe(10000); // 2000 + 8000
+
+      await useAppStore.getState().deleteTransaction(expTx.id);
+      const afterState = useAppStore.getState();
+      expect(afterState.transactions.some((t) => t.id === expTx.id)).toBe(false);
+      expect(afterState.pendingOutboxCount).toBeGreaterThan(0);
+      expect(afterState.accounts.some((a) => a.id === card.id)).toBe(true);
+      const afterSummary = summarizeCurrencyAccounts(
+        afterState.accounts,
+        afterState.transactions,
+        'INR',
+      );
+      expect(afterSummary.totalDebtMinor).toBe(2000);
+      expect(afterSummary.netPositionMinor).toBe(148000); // 150000 bank - 2000 debt
+    } finally {
+      process.env.EXPO_PUBLIC_SUPABASE_URL = prevUrl;
+      process.env.EXPO_PUBLIC_SUPABASE_PUBLISHABLE_KEY = prevKey;
+      process.env.EXPO_PUBLIC_GOOGLE_WEB_CLIENT_ID = prevGoogle;
+    }
+  });
+
+  test('Stage 3 Store, Sync & Deletion: creates/updates/deletes transfers & card repayments via store, syncs offline->online + tombstones, and verifies 008 SQL & deleteAccountAndData', async () => {
+    const prevUrl = process.env.EXPO_PUBLIC_SUPABASE_URL;
+    const prevKey = process.env.EXPO_PUBLIC_SUPABASE_PUBLISHABLE_KEY;
+    const prevGoogle = process.env.EXPO_PUBLIC_GOOGLE_WEB_CLIENT_ID;
+    process.env.EXPO_PUBLIC_SUPABASE_URL = 'https://abcxyz.supabase.co';
+    process.env.EXPO_PUBLIC_SUPABASE_PUBLISHABLE_KEY = 'sb_publishable_real_12345';
+    process.env.EXPO_PUBLIC_GOOGLE_WEB_CLIENT_ID = '123456-abc.apps.googleusercontent.com';
+
+    try {
+      const migration008 = fs.readFileSync(
+        path.resolve(process.cwd(), 'supabase/migrations/008_v2_transfers.sql'),
+        'utf8',
+      );
+      expect(migration008).toContain('CREATE TABLE IF NOT EXISTS public.transfers');
+      expect(migration008).toContain("kind IN ('transfer', 'credit_card_repayment')");
+      expect(migration008).toContain('binro_validate_transfer_row');
+      expect(migration008).toContain('DELETE FROM public.transfers');
+
+      const { summarizeCurrencyAccounts } = await import(
+        '@/services/calculations/financialCalculations'
+      );
+
+      useAppStore.setState({
+        isInitialized: false,
+        isLoading: false,
+        authUser: null,
+        authBusy: false,
+        accountSwitchConflict: null,
+        lastUsedAccountByTypeCurrency: {},
+      });
+      await useAppStore.getState().initializeApp();
+
+      const bank = await useAppStore.getState().createAccount({
+        name: 'HDFC Savings',
+        type: 'bank',
+        currencyCode: 'INR',
+        openingBalanceMinor: 200000,
+      });
+      const wallet = await useAppStore.getState().createAccount({
+        name: 'PhonePe Wallet',
+        type: 'wallet',
+        currencyCode: 'INR',
+        openingBalanceMinor: 10000,
+      });
+      const card = await useAppStore.getState().createAccount({
+        name: 'HDFC Regalia',
+        type: 'credit_card',
+        currencyCode: 'INR',
+        openingDebtMinor: 15000,
+        creditLimitMinor: 300000,
+      });
+
+      // Offline transfer & repayment via Zustand store
+      const transfer = await useAppStore.getState().createTransfer({
+        kind: 'transfer',
+        fromAccountId: bank.id,
+        toAccountId: wallet.id,
+        amountMinor: 50000,
+        currencyCode: 'INR',
+        transferDate: '2026-11-28',
+        note: 'Top up wallet',
+      });
+      const repayment = await useAppStore.getState().createTransfer({
+        kind: 'credit_card_repayment',
+        fromAccountId: bank.id,
+        toAccountId: card.id,
+        amountMinor: 10000,
+        currencyCode: 'INR',
+        transferDate: '2026-11-29',
+        note: 'Bill payment',
+      });
+
+      let summary = summarizeCurrencyAccounts(
+        useAppStore.getState().accounts,
+        useAppStore.getState().transactions,
+        'INR',
+        useAppStore.getState().transfers,
+      );
+      expect(summary.totalAssetsMinor).toBe(200000); // 140000 bank + 60000 wallet (+0 default cash)
+      expect(summary.totalDebtMinor).toBe(5000); // 15000 - 10000
+      expect(summary.netPositionMinor).toBe(195000); // unchanged net worth (210000 - 15000)
+
+      // Sign in & sync offline transfers to remote Supabase
+      const validJwt = createUnsignedTestJwt({
+        sub: 'g-s3-1',
+        email: 'stage3@example.com',
+      });
+      remoteState.signInWithIdTokenHandler = async () => {
+        const user = {
+          id: 'user-stage3-1',
+          email: 'stage3@example.com',
+          created_at: '2026-01-01T00:00:00.000Z',
+          last_sign_in_at: '2026-11-29T00:00:00.000Z',
+          user_metadata: { full_name: 'Stage3 User' },
+        };
+        return {
+          data: { user, session: { access_token: 'tok-s3', user } },
+          error: null,
+        };
+      };
+      mockGoogleSignInBehavior = async () => ({
+        type: 'success',
+        data: {
+          idToken: validJwt,
+          user: { id: 'g-s3-1', email: 'stage3@example.com', name: 'Stage3 User', photo: null },
+        },
+      });
+
+      const signInRes = await useAppStore.getState().signInWithGoogle();
+      expect(signInRes.status).toBe('success');
+
+      expect(
+        remoteState.tables.transfers.find((r) => r.id === transfer.id && r.kind === 'transfer')
+          ?.amount_minor,
+      ).toBe(50000);
+      expect(
+        remoteState.tables.transfers.find(
+          (r) => r.id === repayment.id && r.kind === 'credit_card_repayment',
+        )?.amount_minor,
+      ).toBe(10000);
+
+      // Failed transfer push marks outbox item failed; retrying succeeds idempotently with zero duplication
+      const retryTransfer = await useAppStore.getState().createTransfer({
+        kind: 'transfer',
+        fromAccountId: wallet.id,
+        toAccountId: bank.id,
+        amountMinor: 5000,
+        currencyCode: 'INR',
+        transferDate: '2026-11-29',
+        note: 'Retry check',
+      });
+      await waitForInFlightSync();
+      remoteState.nextUpsertErrorTable = 'transfers';
+      await activeTestDb?.runAsync(
+        `UPDATE transfers SET note = 'Retry queued' WHERE id = ?`,
+        retryTransfer.id,
+      );
+      await repositories.sync.enqueueFullWorkspaceForMigration('user-stage3-1');
+      const failedTransferSync = await useAppStore.getState().syncNow();
+      expect(failedTransferSync.status).toBe('error');
+      remoteState.nextUpsertErrorTable = null;
+      await activeTestDb?.runAsync(
+        `UPDATE sync_outbox SET next_retry_at = NULL WHERE entity_type = 'transfer' AND entity_id = ?`,
+        retryTransfer.id,
+      );
+      const retryTransferSync = await useAppStore.getState().syncNow();
+      expect(retryTransferSync.status).toBe('synced');
+      expect(
+        remoteState.tables.transfers.filter((r) => r.id === retryTransfer.id).length,
+      ).toBe(1);
+
+      // Update repayment offline & sync, then delete transfer & verify remote tombstone
+      await useAppStore.getState().updateTransfer(repayment.id, { amountMinor: 12000 });
+      await useAppStore.getState().deleteTransfer(transfer.id);
+      await useAppStore.getState().syncNow();
+
+      const remoteRepayment = remoteState.tables.transfers.find((r) => r.id === repayment.id);
+      const remoteDeletedTransfer = remoteState.tables.transfers.find((r) => r.id === transfer.id);
+      expect(remoteRepayment?.amount_minor).toBe(12000);
+      expect(remoteDeletedTransfer?.deleted_at).toBeTruthy();
+
+      // Multi-device conflict resolution & remote tombstone pull on sync
+      const futureStamp = '2099-01-01T00:00:00.000Z';
+      remoteState.tables.transfers = remoteState.tables.transfers.map((r) =>
+        r.id === repayment.id
+          ? {
+              ...r,
+              amount_minor: 14000,
+              note: 'Edited on Device B',
+              updated_at: futureStamp,
+              server_updated_at: futureStamp,
+            }
+          : r.id === retryTransfer.id
+            ? {
+                ...r,
+                deleted_at: futureStamp,
+                updated_at: futureStamp,
+                server_updated_at: futureStamp,
+              }
+            : r,
+      );
+      await useAppStore.getState().syncNow();
+      expect(
+        useAppStore.getState().transfers.find((t) => t.id === repayment.id)?.amountMinor,
+      ).toBe(14000);
+      expect(
+        useAppStore.getState().transfers.some((t) => t.id === retryTransfer.id),
+      ).toBe(false);
+
+      summary = summarizeCurrencyAccounts(
+        useAppStore.getState().accounts,
+        useAppStore.getState().transactions,
+        'INR',
+        useAppStore.getState().transfers,
+      );
+      expect(summary.totalAssetsMinor).toBe(196000); // 200000 + 10000 - 14000
+      expect(summary.totalDebtMinor).toBe(1000); // 15000 - 14000
+      expect(summary.netPositionMinor).toBe(195000); // still unchanged net worth!
+
+      // Fallback account deletion cleans up remote transfers before accounts
+      remoteState.simulateMissingDeleteRpc = true;
+      await useAppStore.getState().deleteAccountAndData();
+      expect(remoteState.tables.transfers.some((r) => r.user_id === 'user-stage3-1')).toBe(false);
+      expect(remoteState.tables.accounts.some((r) => r.user_id === 'user-stage3-1')).toBe(false);
+    } finally {
+      process.env.EXPO_PUBLIC_SUPABASE_URL = prevUrl;
+      process.env.EXPO_PUBLIC_SUPABASE_PUBLISHABLE_KEY = prevKey;
+      process.env.EXPO_PUBLIC_GOOGLE_WEB_CLIENT_ID = prevGoogle;
+    }
+  });
+
+  test('Stage 4 Store, Sync & Deletion: manages Savings Pots & operations via store, syncs offline->online + tombstones, enforces outbox order, and cleans up 009 tables', async () => {
+    const prevUrl = process.env.EXPO_PUBLIC_SUPABASE_URL;
+    const prevKey = process.env.EXPO_PUBLIC_SUPABASE_PUBLISHABLE_KEY;
+    const prevGoogle = process.env.EXPO_PUBLIC_GOOGLE_WEB_CLIENT_ID;
+    process.env.EXPO_PUBLIC_SUPABASE_URL = 'https://abcxyz.supabase.co';
+    process.env.EXPO_PUBLIC_SUPABASE_PUBLISHABLE_KEY = 'sb_publishable_real_12345';
+    process.env.EXPO_PUBLIC_GOOGLE_WEB_CLIENT_ID = '123456-abc.apps.googleusercontent.com';
+
+    try {
+      const migration009 = fs.readFileSync(
+        path.resolve(process.cwd(), 'supabase/migrations/009_v2_savings_pots.sql'),
+        'utf8',
+      );
+      const rlsChecks = fs.readFileSync(
+        path.resolve(process.cwd(), 'supabase/verification/rls_and_security_checks.sql'),
+        'utf8',
+      );
+      expect(migration009).toContain('CREATE TABLE IF NOT EXISTS public.savings_pots');
+      expect(migration009).toContain('CREATE TABLE IF NOT EXISTS public.savings_pot_operations');
+      expect(migration009).toContain('binro_validate_savings_pot_row');
+      expect(migration009).toContain('binro_validate_savings_pot_operation_row');
+      expect(migration009).toContain('DELETE FROM public.savings_pot_operations');
+      expect(migration009).toContain('DELETE FROM public.savings_pots');
+      expect(rlsChecks).toContain('savings_pots');
+      expect(rlsChecks).toContain('savings_pot_operations');
+
+      const {
+        calculateAccountUnreservedBalanceMinor,
+        calculatePotBalanceSummary,
+        summarizeCurrencyAccounts,
+      } = await import('@/services/calculations/financialCalculations');
+
+      useAppStore.setState({
+        isInitialized: false,
+        isLoading: false,
+        authUser: null,
+        authBusy: false,
+        accountSwitchConflict: null,
+        lastUsedAccountByTypeCurrency: {},
+      });
+      await useAppStore.getState().initializeApp();
+
+      const bank = await useAppStore.getState().createAccount({
+        name: 'ICICI Wealth',
+        type: 'bank',
+        currencyCode: 'INR',
+        openingBalanceMinor: 300000,
+      });
+
+      const emergencyPot = await useAppStore.getState().createSavingsPot({
+        name: 'Emergency Reserve',
+        currencyCode: 'INR',
+        targetAmountMinor: 150000,
+        linkedAccountId: bank.id,
+        icon: 'shield',
+        color: '#10B981',
+      });
+      const vacationPot = await useAppStore.getState().createSavingsPot({
+        name: 'Goa Trip',
+        currencyCode: 'INR',
+        targetAmountMinor: 80000,
+        linkedAccountId: bank.id,
+        icon: 'airplane',
+        color: '#2563EB',
+      });
+      const unusedPot = await useAppStore.getState().createSavingsPot({
+        name: 'Empty Pot',
+        currencyCode: 'INR',
+      });
+
+      await useAppStore.getState().allocateToPot({
+        potId: emergencyPot.id,
+        sourceAccountId: bank.id,
+        amountMinor: 120000,
+        currencyCode: 'INR',
+        operationDate: '2026-11-25',
+        note: 'Initial reserve',
+      });
+      await useAppStore.getState().transferBetweenPots({
+        sourcePotId: emergencyPot.id,
+        destinationPotId: vacationPot.id,
+        sourceAccountId: bank.id,
+        amountMinor: 25000,
+        currencyCode: 'INR',
+        operationDate: '2026-11-26',
+        note: 'Split for trip',
+      });
+      await useAppStore.getState().releaseFromPot({
+        potId: emergencyPot.id,
+        destinationAccountId: bank.id,
+        amountMinor: 15000,
+        currencyCode: 'INR',
+        operationDate: '2026-11-27',
+        note: 'Release part',
+      });
+
+      const stateAfterOps = useAppStore.getState();
+      // Bank actual balance stays 300,000; reserved = 120,000 - 15,000 = 105,000; unreserved = 195,000
+      expect(
+        calculateAccountUnreservedBalanceMinor(
+          bank,
+          stateAfterOps.transactions,
+          stateAfterOps.transfers,
+          stateAfterOps.savingsPotOperations,
+        ),
+      ).toBe(195000);
+      expect(
+        summarizeCurrencyAccounts(
+          stateAfterOps.accounts,
+          stateAfterOps.transactions,
+          'INR',
+          stateAfterOps.transfers,
+        ).totalAssetsMinor,
+      ).toBe(300000);
+
+      expect(
+        calculatePotBalanceSummary(
+          emergencyPot,
+          stateAfterOps.savingsPotOperations,
+          stateAfterOps.accounts,
+        ).currentBalanceMinor,
+      ).toBe(80000);
+      expect(
+        calculatePotBalanceSummary(
+          vacationPot,
+          stateAfterOps.savingsPotOperations,
+          stateAfterOps.accounts,
+        ).currentBalanceMinor,
+      ).toBe(25000);
+
+      // Sign in & sync offline pots + operations to remote Supabase
+      const validJwt = createUnsignedTestJwt({
+        sub: 'g-s4-1',
+        email: 'stage4@example.com',
+      });
+      remoteState.signInWithIdTokenHandler = async () => {
+        const user = {
+          id: 'user-stage4-1',
+          email: 'stage4@example.com',
+          created_at: '2026-01-01T00:00:00.000Z',
+          last_sign_in_at: '2026-11-29T00:00:00.000Z',
+          user_metadata: { full_name: 'Stage4 User' },
+        };
+        return {
+          data: { user, session: { access_token: 'tok-s4', user } },
+          error: null,
+        };
+      };
+      mockGoogleSignInBehavior = async () => ({
+        type: 'success',
+        data: {
+          idToken: validJwt,
+          user: { id: 'g-s4-1', email: 'stage4@example.com', name: 'Stage4 User', photo: null },
+        },
+      });
+
+      const signInRes = await useAppStore.getState().signInWithGoogle();
+      expect(signInRes.status).toBe('success');
+
+      expect(
+        remoteState.tables.savings_pots.filter((r) => r.user_id === 'user-stage4-1').length,
+      ).toBe(3);
+      expect(
+        remoteState.tables.savings_pot_operations.filter((r) => r.user_id === 'user-stage4-1').length,
+      ).toBe(3);
+
+      // Delete unused pot, archive emergency pot -> sync propagates tombstones and archive flag
+      await useAppStore.getState().deleteSavingsPot(unusedPot.id);
+      await useAppStore.getState().archiveSavingsPot(emergencyPot.id);
+      await useAppStore.getState().syncNow();
+
+      expect(
+        remoteState.tables.savings_pots.find((r) => r.id === unusedPot.id)?.deleted_at,
+      ).toBeTruthy();
+      expect(
+        remoteState.tables.savings_pots.find((r) => r.id === emergencyPot.id)?.is_archived,
+      ).toBe(true);
+
+      // Simulate Device B updating target + adding a new remote allocation -> pull via syncNow()
+      const futureStamp = '2099-01-01T00:00:00.000Z';
+      remoteState.tables.savings_pots = remoteState.tables.savings_pots.map((r) =>
+        r.id === vacationPot.id
+          ? {
+              ...r,
+              target_amount_minor: 95000,
+              updated_at: futureStamp,
+              server_updated_at: futureStamp,
+            }
+          : r,
+      );
+      remoteState.tables.savings_pot_operations.push({
+        user_id: 'user-stage4-1',
+        id: 'remote-op-1',
+        operation_type: 'allocation',
+        source_pot_id: null,
+        destination_pot_id: vacationPot.id,
+        source_account_id: bank.id,
+        amount_minor: 15000,
+        currency_code: 'INR',
+        operation_date: '2026-11-28',
+        note: 'From Device B',
+        deleted_at: null,
+        created_at: futureStamp,
+        updated_at: futureStamp,
+        server_updated_at: futureStamp,
+      });
+
+      await useAppStore.getState().syncNow();
+      expect(
+        useAppStore.getState().savingsPots.find((p) => p.id === vacationPot.id)?.targetAmountMinor,
+      ).toBe(95000);
+      expect(
+        calculatePotBalanceSummary(
+          useAppStore.getState().savingsPots.find((p) => p.id === vacationPot.id)!,
+          useAppStore.getState().savingsPotOperations,
+          useAppStore.getState().accounts,
+        ).currentBalanceMinor,
+      ).toBe(40000);
+
+      // Fallback account deletion cleans up savings_pot_operations & savings_pots before accounts
+      remoteState.simulateMissingDeleteRpc = true;
+      await useAppStore.getState().deleteAccountAndData();
+      expect(
+        remoteState.tables.savings_pot_operations.some((r) => r.user_id === 'user-stage4-1'),
+      ).toBe(false);
+      expect(
+        remoteState.tables.savings_pots.some((r) => r.user_id === 'user-stage4-1'),
+      ).toBe(false);
+      expect(
+        remoteState.tables.accounts.some((r) => r.user_id === 'user-stage4-1'),
+      ).toBe(false);
+    } finally {
+      process.env.EXPO_PUBLIC_SUPABASE_URL = prevUrl;
+      process.env.EXPO_PUBLIC_SUPABASE_PUBLISHABLE_KEY = prevKey;
+      process.env.EXPO_PUBLIC_GOOGLE_WEB_CLIENT_ID = prevGoogle;
+    }
+  });
+
+  test('Stage 5 Store, Sync & Guard Recovery: syncs pot-funded expenses, retries tombstone-first when remote guard blocks tx update, and converges multi-device LWW edits/tombstones', async () => {
+    const prevUrl = process.env.EXPO_PUBLIC_SUPABASE_URL;
+    const prevKey = process.env.EXPO_PUBLIC_SUPABASE_PUBLISHABLE_KEY;
+    const prevGoogle = process.env.EXPO_PUBLIC_GOOGLE_WEB_CLIENT_ID;
+    process.env.EXPO_PUBLIC_SUPABASE_URL = 'https://abcxyz.supabase.co';
+    process.env.EXPO_PUBLIC_SUPABASE_PUBLISHABLE_KEY = 'sb_publishable_real_12345';
+    process.env.EXPO_PUBLIC_GOOGLE_WEB_CLIENT_ID = '123456-abc.apps.googleusercontent.com';
+
+    try {
+      const {
+        calculateAccountBalanceSummary,
+        calculateAccountUnreservedBalanceMinor,
+        calculatePotBalanceSummary,
+        getExpenseSpendOperationForTransaction,
+      } = await import('@/services/calculations/financialCalculations');
+      const { ENTITY_PUSH_ORDER } = await import('@/services/sync/syncEngine');
+
+      expect(ENTITY_PUSH_ORDER.indexOf('transaction')).toBeGreaterThan(
+        ENTITY_PUSH_ORDER.indexOf('savings_pot'),
+      );
+      expect(ENTITY_PUSH_ORDER.indexOf('savings_pot_operation')).toBeGreaterThan(
+        ENTITY_PUSH_ORDER.indexOf('transaction'),
+      );
+
+      useAppStore.setState({
+        isInitialized: false,
+        isLoading: false,
+        authUser: null,
+        authBusy: false,
+        accountSwitchConflict: null,
+        lastUsedAccountByTypeCurrency: {},
+      });
+      await useAppStore.getState().initializeApp();
+
+      const bank = await useAppStore.getState().createAccount({
+        name: 'Primary Bank',
+        type: 'bank',
+        currencyCode: 'INR',
+        openingBalanceMinor: 50000,
+      });
+      const laptopPot = await useAppStore.getState().createSavingsPot({
+        name: 'Laptop',
+        currencyCode: 'INR',
+        targetAmountMinor: 30000,
+        linkedAccountId: bank.id,
+      });
+      await useAppStore.getState().allocateToPot({
+        potId: laptopPot.id,
+        sourceAccountId: bank.id,
+        amountMinor: 20000,
+        currencyCode: 'INR',
+        operationDate: '2026-11-25',
+      });
+
+      // Create pot-funded expense offline via store
+      const potExpense = await useAppStore.getState().createTransaction({
+        type: 'expense',
+        title: 'Laptop RAM',
+        amountMinor: 5000,
+        currencyCode: 'INR',
+        accountId: bank.id,
+        savingsPotId: laptopPot.id,
+        requireExplicitAccount: true,
+        categoryId: 'cat-exp-shopping',
+        categoryNameSnapshot: 'Shopping',
+        paymentMethodId: 'pm-bank',
+        paymentMethod: 'Bank Transfer',
+        transactionDate: '2026-11-26',
+      });
+      expect(potExpense.savingsPotId).toBe(laptopPot.id);
+
+      let storeState = useAppStore.getState();
+      expect(
+        calculateAccountBalanceSummary(bank, storeState.transactions, storeState.transfers)
+          .assetBalanceMinor,
+      ).toBe(45000);
+      expect(
+        calculatePotBalanceSummary(
+          laptopPot,
+          storeState.savingsPotOperations,
+          storeState.accounts,
+        ).currentBalanceMinor,
+      ).toBe(15000);
+      expect(
+        calculateAccountUnreservedBalanceMinor(
+          bank,
+          storeState.transactions,
+          storeState.transfers,
+          storeState.savingsPotOperations,
+        ),
+      ).toBe(30000);
+
+      // Sign in & push Stage 5 records to remote
+      const validJwt = createUnsignedTestJwt({
+        sub: 'g-s5-1',
+        email: 'stage5@example.com',
+      });
+      remoteState.signInWithIdTokenHandler = async () => {
+        const user = {
+          id: 'user-stage5-1',
+          email: 'stage5@example.com',
+          created_at: '2026-01-01T00:00:00.000Z',
+          last_sign_in_at: '2026-11-29T00:00:00.000Z',
+          user_metadata: { full_name: 'Stage5 User' },
+        };
+        return {
+          data: { user, session: { access_token: 'tok-s5', user } },
+          error: null,
+        };
+      };
+      mockGoogleSignInBehavior = async () => ({
+        type: 'success',
+        data: {
+          idToken: validJwt,
+          user: { id: 'g-s5-1', email: 'stage5@example.com', name: 'Stage5 User', photo: null },
+        },
+      });
+
+      const signInRes = await useAppStore.getState().signInWithGoogle();
+      expect(signInRes.status).toBe('success');
+
+      const remoteSpendOp = remoteState.tables.savings_pot_operations.find(
+        (r) => r.operation_type === 'expense_spend' && r.transaction_id === potExpense.id,
+      );
+      expect(remoteSpendOp).toBeTruthy();
+      expect(remoteSpendOp?.source_pot_id).toBe(laptopPot.id);
+      expect(remoteSpendOp?.amount_minor).toBe(5000);
+
+      // Convert pot-funded expense to income offline (which soft-deletes the expense_spend op).
+      // On push, remote transactions.upsert hits trg_transactions_pot_spend_guard while old op is active remotely,
+      // and pushOutboxForUser retries by pushing the tombstoned savings_pot_operation first!
+      const convertedToIncome = await useAppStore.getState().updateTransaction(potExpense.id, {
+        type: 'income',
+        title: 'Converted Refund',
+        categoryId: 'cat-inc-other',
+        categoryNameSnapshot: 'Other Income',
+        savingsPotId: null,
+      });
+      expect(convertedToIncome.type).toBe('income');
+      expect(convertedToIncome.savingsPotId).toBeNull();
+
+      const pushRetryRes = await useAppStore.getState().syncNow();
+      expect(pushRetryRes.status).toBe('synced');
+      expect(
+        remoteState.tables.transactions.find((r) => r.id === potExpense.id)?.type,
+      ).toBe('income');
+      expect(
+        remoteState.tables.savings_pot_operations.find((r) => r.id === remoteSpendOp?.id)
+          ?.deleted_at,
+      ).toBeTruthy();
+
+      // Create a second pot-funded expense, sync it, then simulate Device B converting it to income + tombstoning its spend op remotely
+      const secondPotExpense = await useAppStore.getState().createTransaction({
+        type: 'expense',
+        title: 'USB Dock',
+        amountMinor: 3000,
+        currencyCode: 'INR',
+        accountId: bank.id,
+        savingsPotId: laptopPot.id,
+        requireExplicitAccount: true,
+        categoryId: 'cat-exp-shopping',
+        categoryNameSnapshot: 'Shopping',
+        paymentMethodId: 'pm-bank',
+        paymentMethod: 'Bank Transfer',
+        transactionDate: '2026-11-27',
+      });
+      await waitForInFlightSync();
+      await useAppStore.getState().syncNow();
+
+      const secondOp = getExpenseSpendOperationForTransaction(
+        secondPotExpense.id,
+        useAppStore.getState().savingsPotOperations,
+      )!;
+      expect(secondOp).toBeTruthy();
+
+      // Simulate Device B simultaneously tombstoning secondOp and updating secondPotExpense to income
+      const futureStamp = '2099-01-01T00:00:00.000Z';
+      remoteState.tables.savings_pot_operations = remoteState.tables.savings_pot_operations.map((r) =>
+        r.id === secondOp.id
+          ? { ...r, deleted_at: futureStamp, updated_at: futureStamp, server_updated_at: futureStamp }
+          : r,
+      );
+      remoteState.tables.transactions = remoteState.tables.transactions.map((r) =>
+        r.id === secondPotExpense.id
+          ? {
+              ...r,
+              type: 'income',
+              title: 'Device B Converted',
+              category_id: 'cat-inc-other',
+              category_name_snapshot: 'Other Income',
+              updated_at: futureStamp,
+              server_updated_at: futureStamp,
+            }
+          : r,
+      );
+
+      // Pull must pre-tombstone secondOp BEFORE applying secondPotExpense update so SQLite trg_tx_guard_active_pot_spend succeeds!
+      const pullRes = await useAppStore.getState().syncNow();
+      expect(pullRes.status).toBe('synced');
+      storeState = useAppStore.getState();
+      const convergedTx = storeState.transactions.find((t) => t.id === secondPotExpense.id);
+      expect(convergedTx?.type).toBe('income');
+      expect(convergedTx?.savingsPotId).toBeNull();
+      expect(
+        calculatePotBalanceSummary(
+          laptopPot,
+          storeState.savingsPotOperations,
+          storeState.accounts,
+        ).currentBalanceMinor,
+      ).toBe(20000);
+
+      // LWW conflict on active unique transaction_id index across two devices:
+      // Local creates a pot-funded expense, then pulls a newer remote expense_spend op on the SAME tx from a different pot!
+      const travelPot = await useAppStore.getState().createSavingsPot({
+        name: 'Travel',
+        currencyCode: 'INR',
+        linkedAccountId: bank.id,
+      });
+      await useAppStore.getState().allocateToPot({
+        potId: travelPot.id,
+        sourceAccountId: bank.id,
+        amountMinor: 10000,
+        currencyCode: 'INR',
+        operationDate: '2026-11-27',
+      });
+      const conflictTx = await useAppStore.getState().createTransaction({
+        type: 'expense',
+        title: 'Backpack',
+        amountMinor: 2500,
+        currencyCode: 'INR',
+        accountId: bank.id,
+        savingsPotId: laptopPot.id,
+        requireExplicitAccount: true,
+        categoryId: 'cat-exp-shopping',
+        categoryNameSnapshot: 'Shopping',
+        paymentMethodId: 'pm-bank',
+        paymentMethod: 'Bank Transfer',
+        transactionDate: '2026-11-28',
+      });
+      await waitForInFlightSync();
+      await useAppStore.getState().syncNow();
+
+      const localConflictOp = getExpenseSpendOperationForTransaction(
+        conflictTx.id,
+        useAppStore.getState().savingsPotOperations,
+      )!;
+      const evenNewerStamp = '2099-02-01T00:00:00.000Z';
+      remoteState.tables.savings_pot_operations = remoteState.tables.savings_pot_operations.map((r) =>
+        r.id === localConflictOp.id
+          ? { ...r, deleted_at: evenNewerStamp, updated_at: evenNewerStamp, server_updated_at: evenNewerStamp }
+          : r,
+      );
+      remoteState.tables.savings_pot_operations.push({
+        user_id: 'user-stage5-1',
+        id: 'remote-lww-op',
+        operation_type: 'expense_spend',
+        source_pot_id: travelPot.id,
+        destination_pot_id: null,
+        source_account_id: bank.id,
+        transaction_id: conflictTx.id,
+        amount_minor: 2500,
+        currency_code: 'INR',
+        operation_date: '2026-11-28',
+        note: 'Switched pot on Device B',
+        deleted_at: null,
+        created_at: evenNewerStamp,
+        updated_at: evenNewerStamp,
+        server_updated_at: evenNewerStamp,
+      });
+
+      const conflictPullRes = await useAppStore.getState().syncNow();
+      expect(conflictPullRes.status).toBe('synced');
+      storeState = useAppStore.getState();
+      expect(
+        storeState.transactions.find((t) => t.id === conflictTx.id)?.savingsPotId,
+      ).toBe(travelPot.id);
+      expect(
+        calculatePotBalanceSummary(
+          laptopPot,
+          storeState.savingsPotOperations,
+          storeState.accounts,
+        ).currentBalanceMinor,
+      ).toBe(20000);
+      expect(
+        calculatePotBalanceSummary(
+          travelPot,
+          storeState.savingsPotOperations,
+          storeState.accounts,
+        ).currentBalanceMinor,
+      ).toBe(7500);
+
+      // Fallback account deletion cleans up remote savings_pot_operations, transactions, savings_pots & accounts cleanly
+      remoteState.simulateMissingDeleteRpc = true;
+      await useAppStore.getState().deleteAccountAndData();
+      expect(
+        remoteState.tables.savings_pot_operations.some((r) => r.user_id === 'user-stage5-1'),
+      ).toBe(false);
+      expect(
+        remoteState.tables.transactions.some((r) => r.user_id === 'user-stage5-1'),
+      ).toBe(false);
+      expect(
+        remoteState.tables.savings_pots.some((r) => r.user_id === 'user-stage5-1'),
+      ).toBe(false);
+      expect(
+        remoteState.tables.accounts.some((r) => r.user_id === 'user-stage5-1'),
+      ).toBe(false);
+    } finally {
+      process.env.EXPO_PUBLIC_SUPABASE_URL = prevUrl;
+      process.env.EXPO_PUBLIC_SUPABASE_PUBLISHABLE_KEY = prevKey;
+      process.env.EXPO_PUBLIC_GOOGLE_WEB_CLIENT_ID = prevGoogle;
+    }
+  });
+
+  test('Stage 5 Guard Recovery: soft-deleting pot-funded expense retries tombstone-first across >100-item outbox batch boundaries', async () => {
+    const prevUrl = process.env.EXPO_PUBLIC_SUPABASE_URL;
+    const prevKey = process.env.EXPO_PUBLIC_SUPABASE_PUBLISHABLE_KEY;
+    const prevGoogle = process.env.EXPO_PUBLIC_GOOGLE_WEB_CLIENT_ID;
+    process.env.EXPO_PUBLIC_SUPABASE_URL = 'https://abcxyz.supabase.co';
+    process.env.EXPO_PUBLIC_SUPABASE_PUBLISHABLE_KEY = 'sb_publishable_real_12345';
+    process.env.EXPO_PUBLIC_GOOGLE_WEB_CLIENT_ID = '123456-abc.apps.googleusercontent.com';
+
+    try {
+      const { getExpenseSpendOperationForTransaction } = await import(
+        '@/services/calculations/financialCalculations'
+      );
+
+      useAppStore.setState({
+        isInitialized: false,
+        isLoading: false,
+        authUser: null,
+        authBusy: false,
+        accountSwitchConflict: null,
+        lastUsedAccountByTypeCurrency: {},
+      });
+      await useAppStore.getState().initializeApp();
+
+      const bank = await useAppStore.getState().createAccount({
+        name: 'Batch Bank',
+        type: 'bank',
+        currencyCode: 'INR',
+        openingBalanceMinor: 50000,
+      });
+      const pot = await useAppStore.getState().createSavingsPot({
+        name: 'Batch Pot',
+        currencyCode: 'INR',
+        linkedAccountId: bank.id,
+      });
+      await useAppStore.getState().allocateToPot({
+        potId: pot.id,
+        sourceAccountId: bank.id,
+        amountMinor: 20000,
+        currencyCode: 'INR',
+        operationDate: '2026-11-25',
+      });
+      const potTx = await useAppStore.getState().createTransaction({
+        type: 'expense',
+        title: 'Batch Expense',
+        amountMinor: 4000,
+        currencyCode: 'INR',
+        accountId: bank.id,
+        savingsPotId: pot.id,
+        requireExplicitAccount: true,
+        categoryId: 'cat-exp-shopping',
+        categoryNameSnapshot: 'Shopping',
+        paymentMethodId: 'pm-bank',
+        paymentMethod: 'Bank Transfer',
+        transactionDate: '2026-11-26',
+      });
+      const spendOp = getExpenseSpendOperationForTransaction(
+        potTx.id,
+        useAppStore.getState().savingsPotOperations,
+      )!;
+
+      const validJwt = createUnsignedTestJwt({
+        sub: 'g-s5-batch',
+        email: 'stage5batch@example.com',
+      });
+      remoteState.signInWithIdTokenHandler = async () => {
+        const user = {
+          id: 'user-stage5-batch',
+          email: 'stage5batch@example.com',
+          created_at: '2026-01-01T00:00:00.000Z',
+          last_sign_in_at: '2026-11-29T00:00:00.000Z',
+          user_metadata: { full_name: 'Batch User' },
+        };
+        return {
+          data: { user, session: { access_token: 'tok-s5-batch', user } },
+          error: null,
+        };
+      };
+      mockGoogleSignInBehavior = async () => ({
+        type: 'success',
+        data: {
+          idToken: validJwt,
+          user: { id: 'g-s5-batch', email: 'stage5batch@example.com', name: 'Batch User', photo: null },
+        },
+      });
+
+      const signInRes = await useAppStore.getState().signInWithGoogle();
+      expect(signInRes.status).toBe('success');
+
+      // Delete the synced pot-funded expense locally -> both transaction & savings_pot_operation are soft-deleted.
+      await useAppStore.getState().deleteTransaction(potTx.id);
+
+      // Force outbox ordering across a >100-item boundary: transaction delete in batch 1,
+      // 105 unrelated tags between them, and savings_pot_operation delete in batch 2.
+      await activeTestDb?.runAsync(
+        `UPDATE sync_outbox SET created_at = '2020-01-01T00:00:00.000Z'
+         WHERE entity_type = 'transaction' AND entity_id = ?`,
+        potTx.id,
+      );
+      for (let i = 0; i < 105; i += 1) {
+        const tag = await repositories.tags.create({
+          name: `FillerTag-${i}`,
+          color: '#10B981',
+        });
+        await activeTestDb?.runAsync(
+          `UPDATE sync_outbox SET created_at = ?
+           WHERE entity_type = 'tag' AND entity_id = ?`,
+          `2021-01-01T00:01:${String(i).padStart(2, '0')}.000Z`,
+          tag.id,
+        );
+      }
+      await activeTestDb?.runAsync(
+        `UPDATE sync_outbox SET created_at = '2025-01-01T00:00:00.000Z'
+         WHERE entity_type = 'savings_pot_operation' AND entity_id = ?`,
+        spendOp.id,
+      );
+
+      const syncRes = await useAppStore.getState().syncNow();
+      expect(syncRes.status).toBe('synced');
+      expect(
+        remoteState.tables.transactions.find((r) => r.id === potTx.id)?.deleted_at,
+      ).toBeTruthy();
+      expect(
+        remoteState.tables.savings_pot_operations.find((r) => r.id === spendOp.id)?.deleted_at,
+      ).toBeTruthy();
+    } finally {
+      process.env.EXPO_PUBLIC_SUPABASE_URL = prevUrl;
+      process.env.EXPO_PUBLIC_SUPABASE_PUBLISHABLE_KEY = prevKey;
+      process.env.EXPO_PUBLIC_GOOGLE_WEB_CLIENT_ID = prevGoogle;
+    }
+  });
 });
-
-
-
-

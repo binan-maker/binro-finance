@@ -6,6 +6,7 @@ export const repositories = createRepositories(getDatabase);
 
 export {
   createRepositories,
+  SQLiteAccountRepository,
   SQLiteBackupRepository,
   SQLiteBudgetRepository,
   SQLiteCategoryRepository,
@@ -15,4 +16,5 @@ export {
   SQLiteSettingsRepository,
   SQLiteTagRepository,
   SQLiteTransactionRepository,
+  SQLiteTransferRepository,
 } from './factory';

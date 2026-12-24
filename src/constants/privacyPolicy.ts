@@ -19,8 +19,11 @@ export const PRIVACY_POLICY_SECTIONS: readonly PrivacyPolicySection[] = [
       'When you use BinRo Finance, your financial workspace is stored locally in an on-device SQLite database and private app file storage.',
     ],
     bullets: [
-      'Transactions (income and expense entries, titles, amounts, dates, notes, categories, payment methods, and tags).',
-      'Budgets (monthly, biweekly, or yearly spending limits), opening balance, default currency, theme, and date format preferences.',
+      'Accounts (cash, bank, mobile/digital wallets, and credit cards), including opening balances, credit card opening debt or limits, net worth inclusion flags, and default selections.',
+      'Transactions (income and expense entries, titles, amounts, dates, notes, linked accounts, categories, payment methods, and tags).',
+      'Transfers and credit card repayments between your accounts.',
+      'Virtual savings pots and pot operations (allocations, releases, pot transfers, and pot-funded expenses).',
+      'Budgets (monthly, biweekly, or yearly spending limits), default currency, theme, and date format preferences.',
       'Optional profile details you choose to enter: Display Name, Bio / Note, Date of Birth, Gender, and custom profile, category, or payment-method images.',
       'In-app notifications stored locally in your workspace (such as budget alerts, backup summaries, and account sign-in notices).',
     ],
@@ -34,7 +37,7 @@ export const PRIVACY_POLICY_SECTIONS: readonly PrivacyPolicySection[] = [
     ],
     bullets: [
       'Account details received from Google: your Google user identifier, email address, display name, and Google profile photo URL (used as a default avatar unless replaced or removed).',
-      'Synced workspace data: your profile, settings, categories, payment methods, tags, budgets, transactions, and any custom images uploaded to the private binro-media storage bucket.',
+      'Synced workspace data: your profile, settings, accounts, transfers, savings pots and pot operations, categories, payment methods, tags, budgets, transactions, and any custom images uploaded to the private binro-media storage bucket.',
       'Data isolation: cloud tables and storage folders are scoped per authenticated user ID via database Row Level Security (RLS) policies.',
     ],
   },

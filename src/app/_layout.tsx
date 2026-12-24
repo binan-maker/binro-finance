@@ -212,6 +212,17 @@ export default function RootLayout() {
         <Stack.Screen name="account/index" />
         <Stack.Screen name="account/danger-zone" />
         <Stack.Screen name="currency/index" />
+        <Stack.Screen name="accounts/index" />
+        <Stack.Screen name="accounts/[id]" />
+        <Stack.Screen name="transfers/new" />
+        <Stack.Screen name="transfers/repay" />
+        <Stack.Screen name="transfers/[id]" />
+        <Stack.Screen name="pots/index" />
+        <Stack.Screen name="pots/new" />
+        <Stack.Screen name="pots/[id]" />
+        <Stack.Screen name="pots/allocate" />
+        <Stack.Screen name="pots/release" />
+        <Stack.Screen name="pots/move" />
         <Stack.Screen name="transactions/add" options={{ presentation: 'modal' }} />
         <Stack.Screen name="transactions/filters" />
         <Stack.Screen name="transactions/[id]" />
