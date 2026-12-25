@@ -84,6 +84,15 @@ interface MockRemoteState {
   nextUpsertErrorTable: string | null;
   simulateMissingDeleteRpc: boolean;
   deleteRpcCalls: number;
+  simulateMissingReplaceTaxRpc: boolean;
+  replaceTaxRpcCalls: { fn: string; args: Record<string, unknown> }[];
+  taxUpsertCalls: Record<string, unknown>[][];
+  replaceTaxRpcErrorHandler:
+    | ((args: Record<string, unknown>) => { code?: string; status?: number; message?: string } | null)
+    | null;
+  taxUpsertErrorHandler:
+    | ((rows: Record<string, unknown>[]) => { code?: string; status?: number; message?: string } | null)
+    | null;
   sessionUser: {
     id: string;
     email?: string | null;
@@ -134,6 +143,7 @@ const remoteState: MockRemoteState = {
     savings_pots: [],
     savings_pot_operations: [],
     transaction_tags: [],
+    transaction_taxes: [],
     analytics_events: [],
     user_entitlements: [],
   },
@@ -144,6 +154,11 @@ const remoteState: MockRemoteState = {
   nextUpsertErrorTable: null,
   simulateMissingDeleteRpc: false,
   deleteRpcCalls: 0,
+  simulateMissingReplaceTaxRpc: false,
+  replaceTaxRpcCalls: [],
+  taxUpsertCalls: [],
+  replaceTaxRpcErrorHandler: null,
+  taxUpsertErrorHandler: null,
   sessionUser: null,
   simulateSessionPersistFailure: false,
   signInWithIdTokenHandler: async () => ({
@@ -163,6 +178,11 @@ function resetRemoteState() {
   remoteState.nextUpsertErrorTable = null;
   remoteState.simulateMissingDeleteRpc = false;
   remoteState.deleteRpcCalls = 0;
+  remoteState.simulateMissingReplaceTaxRpc = false;
+  remoteState.replaceTaxRpcCalls = [];
+  remoteState.taxUpsertCalls = [];
+  remoteState.replaceTaxRpcErrorHandler = null;
+  remoteState.taxUpsertErrorHandler = null;
   remoteState.sessionUser = null;
   remoteState.simulateSessionPersistFailure = false;
 }
@@ -258,7 +278,7 @@ function createMockSupabaseClient() {
         },
       }),
     },
-    rpc: async (fnName: string) => {
+    rpc: async (fnName: string, args: Record<string, unknown> = {}) => {
       if (fnName === 'delete_own_account') {
         remoteState.deleteRpcCalls += 1;
         if (remoteState.simulateMissingDeleteRpc) {
@@ -286,6 +306,297 @@ function createMockSupabaseClient() {
         remoteState.sessionUser = null;
         return { data: null, error: null };
       }
+
+      if (fnName === 'replace_transaction_taxes') {
+        remoteState.replaceTaxRpcCalls.push({
+          fn: fnName,
+          args: JSON.parse(JSON.stringify(args)) as Record<string, unknown>,
+        });
+
+        if (remoteState.simulateMissingReplaceTaxRpc) {
+          return {
+            data: null,
+            error: {
+              code: 'PGRST202',
+              message:
+                'Could not find the function public.replace_transaction_taxes(p_components, p_new_amount_minor, p_new_type, p_transaction_id) in the schema cache',
+            },
+          };
+        }
+
+        if (remoteState.replaceTaxRpcErrorHandler) {
+          const injected = remoteState.replaceTaxRpcErrorHandler(args);
+          if (injected) {
+            return { data: null, error: injected };
+          }
+        }
+
+        const uid = remoteState.sessionUser?.id;
+        if (!uid) {
+          return { data: null, error: { code: '42501', message: 'Not authenticated' } };
+        }
+
+        const txId = args.p_transaction_id;
+        const components = args.p_components;
+        const newAmountRaw = args.p_new_amount_minor ?? null;
+        const newTypeRaw = args.p_new_type ?? null;
+        const expectedActiveIdsRaw = args.p_expected_active_ids;
+        if (typeof txId !== 'string' || !txId) {
+          return { data: null, error: { code: 'P0001', message: 'Invalid transaction_id' } };
+        }
+        if (!Array.isArray(components)) {
+          return {
+            data: null,
+            error: { code: 'P0001', message: 'p_components must be a JSON array' },
+          };
+        }
+        if (expectedActiveIdsRaw === null || expectedActiveIdsRaw === undefined) {
+          return {
+            data: null,
+            error: { code: 'P0001', message: 'p_expected_active_ids is required' },
+          };
+        }
+        if (!Array.isArray(expectedActiveIdsRaw)) {
+          return {
+            data: null,
+            error: { code: 'P0001', message: 'p_expected_active_ids must be an array' },
+          };
+        }
+        const expectedSet = new Set<string>();
+        for (const rawId of expectedActiveIdsRaw) {
+          if (typeof rawId !== 'string' || rawId.trim().length === 0) {
+            return {
+              data: null,
+              error: {
+                code: 'P0001',
+                message: 'p_expected_active_ids must not contain null or blank elements',
+              },
+            };
+          }
+          expectedSet.add(rawId);
+        }
+        const expectedSorted = Array.from(expectedSet).sort();
+
+        const txRows = (remoteState.tables.transactions = remoteState.tables.transactions ?? []);
+        const txIdx = txRows.findIndex((r) => r.user_id === uid && r.id === txId);
+        if (txIdx < 0) {
+          return { data: null, error: { code: 'P0001', message: 'Transaction not found' } };
+        }
+
+        // Optimistic concurrency snapshot check (matches migration 012 FOR UPDATE check)
+        const currentRemoteTaxes = (remoteState.tables.transaction_taxes ?? []).filter(
+          (r) => r.user_id === uid && r.transaction_id === txId && !r.deleted_at,
+        );
+        const actualSorted = currentRemoteTaxes.map((r) => String(r.id)).sort();
+        if (
+          expectedSorted.length !== actualSorted.length ||
+          expectedSorted.some((id, idx) => id !== actualSorted[idx])
+        ) {
+          return {
+            data: null,
+            error: {
+              code: '40001',
+              message: `TAX_SNAPSHOT_MISMATCH: Active remote tax components changed concurrently (expected=${expectedSorted.join(',')} actual=${actualSorted.join(',')})`,
+            },
+          };
+        }
+
+        const txRow = txRows[txIdx]!;
+        const targetAmount =
+          newAmountRaw !== null ? Number(newAmountRaw) : Number(txRow.amount_minor);
+        const targetType = newTypeRaw !== null ? String(newTypeRaw) : String(txRow.type);
+
+        // Upfront validation matching migration 012
+        const seenIds = new Set<string>();
+        const seenStd = new Set<string>();
+        const seenCustom = new Set<string>();
+        let activeCount = 0;
+        let activeSum = 0;
+        const activeSlots = new Map<
+          string,
+          { tax_type: string; custom_name_key: string | null; amount_minor: number }
+        >();
+
+        for (const rawElem of components) {
+          const elem = rawElem as Record<string, unknown>;
+          const id = String(elem.id ?? '');
+          const taxType = String(elem.tax_type ?? '');
+          const customName = typeof elem.custom_name === 'string' ? elem.custom_name : null;
+          const customNameKey =
+            typeof elem.custom_name_key === 'string' ? elem.custom_name_key : null;
+          const amountMinor = Number(elem.amount_minor);
+          const deletedAt = typeof elem.deleted_at === 'string' ? elem.deleted_at : null;
+
+          if (!id || seenIds.has(id)) {
+            return { data: null, error: { code: 'P0001', message: 'Duplicate or empty tax id' } };
+          }
+          seenIds.add(id);
+          if (!['cgst', 'sgst', 'igst', 'other'].includes(taxType)) {
+            return { data: null, error: { code: 'P0001', message: 'Invalid tax_type' } };
+          }
+          if (!Number.isInteger(amountMinor) || amountMinor < 0) {
+            return {
+              data: null,
+              error: { code: 'P0001', message: 'Tax amount_minor must be a non-negative integer' },
+            };
+          }
+          if (taxType === 'other') {
+            if (!customName || !customNameKey || ['cgst', 'sgst', 'igst'].includes(customNameKey)) {
+              return {
+                data: null,
+                error: { code: 'P0001', message: 'Custom tax name key is invalid or reserved' },
+              };
+            }
+          } else if (customName !== null || customNameKey !== null) {
+            return {
+              data: null,
+              error: {
+                code: 'P0001',
+                message: 'Standard tax components must not include custom_name or custom_name_key',
+              },
+            };
+          }
+
+          if (deletedAt === null) {
+            if (taxType === 'other') {
+              if (seenCustom.has(customNameKey!)) {
+                return {
+                  data: null,
+                  error: {
+                    code: '23505',
+                    message: `Duplicate custom tax name "${customName}" (idx_transaction_taxes_active_custom_name_key)`,
+                  },
+                };
+              }
+              seenCustom.add(customNameKey!);
+            } else {
+              if (seenStd.has(taxType)) {
+                return {
+                  data: null,
+                  error: {
+                    code: '23505',
+                    message: `Duplicate ${taxType.toUpperCase()} tax component (idx_transaction_taxes_active_std_type)`,
+                  },
+                };
+              }
+              seenStd.add(taxType);
+            }
+            activeCount += 1;
+            activeSum += amountMinor;
+            activeSlots.set(id, { tax_type: taxType, custom_name_key: customNameKey, amount_minor: amountMinor });
+          }
+        }
+
+        if (activeCount > 0) {
+          if (txRow.deleted_at) {
+            return {
+              data: null,
+              error: {
+                code: 'P0001',
+                message: 'Tax components require an active income or expense transaction',
+              },
+            };
+          }
+          if (!['income', 'expense'].includes(targetType)) {
+            return {
+              data: null,
+              error: {
+                code: 'P0001',
+                message: 'Tax components are only supported for income and expense transactions',
+              },
+            };
+          }
+          if (activeSum > targetAmount) {
+            return {
+              data: null,
+              error: {
+                code: 'P0001',
+                message: 'Combined tax amount exceeds transaction total',
+              },
+            };
+          }
+        }
+
+        const nowIso = new Date().toISOString();
+        const taxRows = (remoteState.tables.transaction_taxes =
+          remoteState.tables.transaction_taxes ?? []);
+        const stagedTaxRows = taxRows.map((r) => ({ ...r }));
+
+        // Phase 1: staged soft-delete of removed / slot-changed rows + lower shrinking rows
+        for (const existing of stagedTaxRows) {
+          if (existing.user_id !== uid || existing.transaction_id !== txId || existing.deleted_at) {
+            continue;
+          }
+          const slot = activeSlots.get(String(existing.id));
+          if (!slot) {
+            existing.deleted_at = nowIso;
+            existing.updated_at = nowIso;
+          } else if (
+            slot.tax_type !== existing.tax_type ||
+            (slot.custom_name_key ?? null) !== (existing.custom_name_key ?? null)
+          ) {
+            existing.deleted_at = nowIso;
+            existing.updated_at = nowIso;
+          } else if (slot.amount_minor < Number(existing.amount_minor)) {
+            existing.amount_minor = slot.amount_minor;
+            existing.updated_at = nowIso;
+          }
+        }
+
+        // Phase 2: optional parent update
+        if (newAmountRaw !== null || newTypeRaw !== null) {
+          txRows[txIdx] = {
+            ...txRow,
+            amount_minor: targetAmount,
+            type: targetType,
+            updated_at: nowIso,
+            server_updated_at: nowIso,
+          };
+        }
+
+        // Phase 3: upsert exact desired rows preserving IDs and existing created_at
+        for (const rawElem of components) {
+          const elem = rawElem as Record<string, unknown>;
+          const id = String(elem.id);
+          const idx = stagedTaxRows.findIndex((r) => r.user_id === uid && r.id === id);
+          if (idx >= 0) {
+            const existing = stagedTaxRows[idx]!;
+            stagedTaxRows[idx] = {
+              ...existing,
+              tax_type: elem.tax_type,
+              custom_name: elem.custom_name ?? null,
+              custom_name_key: elem.custom_name_key ?? null,
+              amount_minor: Number(elem.amount_minor),
+              sort_order: Number(elem.sort_order ?? 0),
+              deleted_at: elem.deleted_at ?? null,
+              updated_at: elem.updated_at ?? nowIso,
+              server_updated_at: nowIso,
+            };
+          } else {
+            stagedTaxRows.push({
+              user_id: uid,
+              id,
+              transaction_id: txId,
+              tax_type: elem.tax_type,
+              custom_name: elem.custom_name ?? null,
+              custom_name_key: elem.custom_name_key ?? null,
+              amount_minor: Number(elem.amount_minor),
+              sort_order: Number(elem.sort_order ?? 0),
+              deleted_at: elem.deleted_at ?? null,
+              created_at: elem.created_at ?? nowIso,
+              updated_at: elem.updated_at ?? nowIso,
+              server_updated_at: nowIso,
+            });
+          }
+        }
+
+        remoteState.tables.transaction_taxes = stagedTaxRows;
+        return {
+          data: stagedTaxRows.filter((r) => r.user_id === uid && r.transaction_id === txId),
+          error: null,
+        };
+      }
+
       return { data: null, error: { message: `Unknown rpc ${fnName}` } };
     },
     from: (table: string) => {
@@ -305,6 +616,10 @@ function createMockSupabaseClient() {
         },
         eq: (col: string, val: unknown) => {
           filters.push((row) => row[col] === val);
+          return builder;
+        },
+        is: (col: string, val: unknown) => {
+          filters.push((row) => (val === null ? row[col] === null || row[col] === undefined : row[col] === val));
           return builder;
         },
         gt: (col: string, val: unknown) => {
@@ -377,6 +692,17 @@ function createMockSupabaseClient() {
             return { data: null, error: { message: `Simulated upsert error on ${table}` } };
           }
           const items = Array.isArray(payload) ? payload : [payload];
+          if (table === 'transaction_taxes') {
+            remoteState.taxUpsertCalls.push(
+              JSON.parse(JSON.stringify(items)) as Record<string, unknown>[],
+            );
+            if (remoteState.taxUpsertErrorHandler) {
+              const injected = remoteState.taxUpsertErrorHandler(items);
+              if (injected) {
+                return { data: null, error: injected };
+              }
+            }
+          }
           const tableRows = (remoteState.tables[table] = remoteState.tables[table] ?? []);
           const conflictKeys = getConflictKeys(table);
           const serverStamp = new Date().toISOString();
@@ -447,6 +773,120 @@ function createMockSupabaseClient() {
                     },
                   };
                 }
+              }
+
+              // Guard active transaction_taxes sum/type/soft-delete (mirrors migration 012)
+              const activeTaxes = (remoteState.tables.transaction_taxes ?? []).filter(
+                (t) =>
+                  t.user_id === stored.user_id &&
+                  t.transaction_id === stored.id &&
+                  !t.deleted_at,
+              );
+              if (activeTaxes.length > 0) {
+                const activeSum = activeTaxes.reduce((sum, t) => sum + Number(t.amount_minor ?? 0), 0);
+                if (stored.deleted_at) {
+                  return {
+                    data: null,
+                    error: {
+                      code: 'P0001',
+                      message:
+                        'Cannot soft-delete transaction while active tax components exist (trg_transactions_guard_active_taxes)',
+                    },
+                  };
+                }
+                if (!['income', 'expense'].includes(String(stored.type ?? ''))) {
+                  return {
+                    data: null,
+                    error: {
+                      code: 'P0001',
+                      message:
+                        'Tax components are only supported for income and expense transactions (trg_transactions_guard_active_taxes)',
+                    },
+                  };
+                }
+                if (activeSum > Number(stored.amount_minor ?? 0)) {
+                  return {
+                    data: null,
+                    error: {
+                      code: 'P0001',
+                      message:
+                        'Combined tax amount exceeds transaction total (trg_transactions_guard_active_taxes)',
+                    },
+                  };
+                }
+              }
+            }
+
+            if (table === 'transaction_taxes' && !stored.deleted_at) {
+              const parent = (remoteState.tables.transactions ?? []).find(
+                (tx) => tx.user_id === stored.user_id && tx.id === stored.transaction_id,
+              );
+              if (!parent || parent.deleted_at) {
+                return {
+                  data: null,
+                  error: {
+                    code: 'P0001',
+                    message: 'Tax components require an active income or expense transaction',
+                  },
+                };
+              }
+              // Non-deferrable partial unique indexes checked per row
+              if (stored.tax_type === 'other') {
+                const dupCustom = nextRows.find(
+                  (other) =>
+                    other.user_id === stored.user_id &&
+                    other.transaction_id === stored.transaction_id &&
+                    other.id !== stored.id &&
+                    !other.deleted_at &&
+                    other.tax_type === 'other' &&
+                    other.custom_name_key === stored.custom_name_key,
+                );
+                if (dupCustom) {
+                  return {
+                    data: null,
+                    error: {
+                      code: '23505',
+                      message:
+                        'duplicate key value violates unique constraint "idx_transaction_taxes_active_custom_name_key"',
+                    },
+                  };
+                }
+              } else {
+                const dupStd = nextRows.find(
+                  (other) =>
+                    other.user_id === stored.user_id &&
+                    other.transaction_id === stored.transaction_id &&
+                    other.id !== stored.id &&
+                    !other.deleted_at &&
+                    other.tax_type === stored.tax_type,
+                );
+                if (dupStd) {
+                  return {
+                    data: null,
+                    error: {
+                      code: '23505',
+                      message:
+                        'duplicate key value violates unique constraint "idx_transaction_taxes_active_std_type"',
+                    },
+                  };
+                }
+              }
+              const txSum = nextRows
+                .filter(
+                  (t) =>
+                    t.user_id === stored.user_id &&
+                    t.transaction_id === stored.transaction_id &&
+                    !t.deleted_at,
+                )
+                .reduce((acc, t) => acc + Number(t.amount_minor ?? 0), 0);
+              if (txSum > Number(parent.amount_minor ?? 0)) {
+                return {
+                  data: null,
+                  error: {
+                    code: 'P0001',
+                    message: 'Combined tax amount exceeds transaction total',
+                  },
+                };
               }
             }
 
@@ -3844,4 +4284,941 @@ describe('Phase 8: V5 Sync, Auth, Media, Security, Privacy Analytics, Entitlemen
       process.env.EXPO_PUBLIC_GOOGLE_WEB_CLIENT_ID = prevGoogle;
     }
   });
+
+  test('Gate B tax sync: serializeTaxComponentForRpc, buildCompleteTaxReplacementComponents, swaps, 3-way cycle, cross-batch, parent shrink, retries, single-row upsert, missing RPC deferral & partial failure isolation', async () => {
+    const prevUrl = process.env.EXPO_PUBLIC_SUPABASE_URL;
+    const prevKey = process.env.EXPO_PUBLIC_SUPABASE_PUBLISHABLE_KEY;
+    process.env.EXPO_PUBLIC_SUPABASE_URL = 'https://abcxyz.supabase.co';
+    process.env.EXPO_PUBLIC_SUPABASE_PUBLISHABLE_KEY = 'sb_publishable_real_12345';
+
+    try {
+      const { serializeTaxComponentForRpc, buildCompleteTaxReplacementComponents } = await import(
+        '@/services/sync/syncEngine'
+      );
+
+      // 1. Unit checks for RPC serialization & component builder
+      const serialized = serializeTaxComponentForRpc({
+        id: 'tax-ser-1',
+        transactionId: 'tx-ser-1',
+        taxType: 'other',
+        customName: 'Cafe\u0301  Cess',
+        customNameKey: 'spoofed-key',
+        amountMinor: 350,
+        sortOrder: 2,
+        deletedAt: null,
+        createdAt: '2026-12-01T00:00:00.000Z',
+        updatedAt: '2026-12-02T00:00:00.000Z',
+      });
+      expect('user_id' in serialized).toBe(false);
+      expect(serialized).toEqual({
+        id: 'tax-ser-1',
+        tax_type: 'other',
+        custom_name: 'Caf\u00e9 Cess',
+        custom_name_key: 'caf\u00e9 cess',
+        amount_minor: 350,
+        sort_order: 2,
+        deleted_at: null,
+        created_at: '2026-12-01T00:00:00.000Z',
+        updated_at: '2026-12-02T00:00:00.000Z',
+      });
+
+      const built = buildCompleteTaxReplacementComponents(
+        [
+          {
+            id: 't-active-2',
+            transactionId: 'tx-1',
+            taxType: 'other',
+            customName: 'Cafe\u0301  Levy',
+            customNameKey: 'bad',
+            amountMinor: 100,
+            sortOrder: 1,
+            deletedAt: null,
+            createdAt: '2026-12-01T00:00:00.000Z',
+            updatedAt: '2026-12-01T00:00:00.000Z',
+          },
+          {
+            id: 't-old-deleted',
+            transactionId: 'tx-1',
+            taxType: 'igst',
+            customName: null,
+            customNameKey: null,
+            amountMinor: 200,
+            sortOrder: 0,
+            deletedAt: '2026-12-01T01:00:00.000Z',
+            createdAt: '2026-12-01T00:00:00.000Z',
+            updatedAt: '2026-12-01T01:00:00.000Z',
+          },
+        ],
+        [
+          {
+            id: 't-pending-tomb',
+            transactionId: 'tx-1',
+            taxType: 'cgst',
+            customName: null,
+            customNameKey: null,
+            amountMinor: 50,
+            sortOrder: 0,
+            deletedAt: '2026-12-02T00:00:00.000Z',
+            createdAt: '2026-12-01T00:00:00.000Z',
+            updatedAt: '2026-12-02T00:00:00.000Z',
+          },
+        ],
+      );
+      expect(built.map((t) => t.id)).toEqual(['t-pending-tomb', 't-active-2']);
+      expect(built.find((t) => t.id === 't-active-2')?.customNameKey).toBe('caf\u00e9 levy');
+
+      // 2. Link authenticated user
+      remoteState.sessionUser = { id: 'user-tax-rpc', email: 'taxrpc@example.com' };
+      const linkRes = await linkLocalWorkspaceToUser({
+        userId: 'user-tax-rpc',
+        email: 'taxrpc@example.com',
+      });
+      expect(linkRes.status).toBe('synced');
+
+      // 3. CGST <-> SGST 2-way swap preserving IDs, created_at, updated_at, sort_order
+      const txSwap = await repositories.transactions.create({
+        type: 'expense',
+        title: 'Swap Tx',
+        amountMinor: 10000,
+        currencyCode: 'INR',
+        categoryId: 'cat-exp-food',
+        categoryNameSnapshot: 'Food & Drink',
+        paymentMethodId: 'pm-upi',
+        paymentMethod: 'UPI',
+        transactionDate: '2026-12-10',
+        taxComponents: [
+          { taxType: 'cgst', amountMinor: 500 },
+          { taxType: 'sgst', amountMinor: 600 },
+        ],
+      });
+      expect((await runSyncCycle('user-tax-rpc')).status).toBe('synced');
+      const swapA = txSwap.taxComponents!.find((c) => c.taxType === 'cgst')!;
+      const swapB = txSwap.taxComponents!.find((c) => c.taxType === 'sgst')!;
+
+      // Swap tax types in SQLite (staged like a real conflict resolution) while preserving IDs & created_at
+      const swapStamp = '2026-12-20T00:00:00.000Z';
+      await activeTestDb!.runAsync(
+        `UPDATE transaction_taxes SET deleted_at = ?, updated_at = ? WHERE id IN (?, ?)`,
+        swapStamp,
+        swapStamp,
+        swapA.id,
+        swapB.id,
+      );
+      await activeTestDb!.runAsync(
+        `UPDATE transaction_taxes SET tax_type = 'sgst', sort_order = 1, deleted_at = NULL, updated_at = ? WHERE id = ?`,
+        swapStamp,
+        swapA.id,
+      );
+      await activeTestDb!.runAsync(
+        `UPDATE transaction_taxes SET tax_type = 'cgst', sort_order = 0, deleted_at = NULL, updated_at = ? WHERE id = ?`,
+        swapStamp,
+        swapB.id,
+      );
+      await activeTestDb!.runAsync(
+        `INSERT INTO sync_outbox (id, workspace_user_id, entity_type, entity_id, operation, local_updated_at, status, retry_count, next_retry_at, last_error, created_at)
+         VALUES (?, 'user-tax-rpc', 'transaction_tax', ?, 'upsert', ?, 'pending', 0, NULL, NULL, ?),
+                (?, 'user-tax-rpc', 'transaction_tax', ?, 'upsert', ?, 'pending', 0, NULL, NULL, ?)`,
+        'ob-swap-1',
+        swapA.id,
+        swapStamp,
+        swapStamp,
+        'ob-swap-2',
+        swapB.id,
+        swapStamp,
+        swapStamp,
+      );
+
+      remoteState.replaceTaxRpcCalls = [];
+      expect((await runSyncCycle('user-tax-rpc')).status).toBe('synced');
+      expect(remoteState.replaceTaxRpcCalls.length).toBe(1);
+      const swapArgs = remoteState.replaceTaxRpcCalls[0]!.args;
+      expect(swapArgs.p_transaction_id).toBe(txSwap.id);
+      expect(swapArgs.p_expected_active_ids).toEqual([swapA.id, swapB.id].sort());
+      const swapComps = swapArgs.p_components as Record<string, unknown>[];
+      expect(swapComps.every((c) => !('user_id' in c))).toBe(true);
+      const remoteSwapA = remoteState.tables.transaction_taxes.find((r) => r.id === swapA.id)!;
+      const remoteSwapB = remoteState.tables.transaction_taxes.find((r) => r.id === swapB.id)!;
+      expect(remoteSwapA.tax_type).toBe('sgst');
+      expect(remoteSwapA.sort_order).toBe(1);
+      expect(remoteSwapA.created_at).toBe(swapA.createdAt);
+      expect(remoteSwapA.updated_at).toBe(swapStamp);
+      expect(remoteSwapB.tax_type).toBe('cgst');
+      expect(remoteSwapB.sort_order).toBe(0);
+      expect(remoteSwapB.created_at).toBe(swapB.createdAt);
+
+      // 4. Custom-name 2-way swap with NFD -> NFC key recomputation
+      const txCustom = await repositories.transactions.create({
+        type: 'expense',
+        title: 'Custom Swap',
+        amountMinor: 5000,
+        currencyCode: 'INR',
+        categoryId: 'cat-exp-food',
+        categoryNameSnapshot: 'Food & Drink',
+        paymentMethodId: 'pm-upi',
+        paymentMethod: 'UPI',
+        transactionDate: '2026-12-11',
+        taxComponents: [
+          { taxType: 'other', customName: 'Caf\u00e9 Cess', amountMinor: 300 },
+          { taxType: 'other', customName: 'Surcharge', amountMinor: 200 },
+        ],
+      });
+      expect((await runSyncCycle('user-tax-rpc')).status).toBe('synced');
+      const cA = txCustom.taxComponents!.find((c) => c.customNameKey === 'caf\u00e9 cess')!;
+      const cB = txCustom.taxComponents!.find((c) => c.customNameKey === 'surcharge')!;
+      const cStamp = '2026-12-21T00:00:00.000Z';
+      await activeTestDb!.runAsync(
+        `UPDATE transaction_taxes SET deleted_at = ?, updated_at = ? WHERE id IN (?, ?)`,
+        cStamp,
+        cStamp,
+        cA.id,
+        cB.id,
+      );
+      await activeTestDb!.runAsync(
+        `UPDATE transaction_taxes SET custom_name = 'Surcharge', custom_name_key = 'bad-a', deleted_at = NULL, updated_at = ? WHERE id = ?`,
+        cStamp,
+        cA.id,
+      );
+      await activeTestDb!.runAsync(
+        `UPDATE transaction_taxes SET custom_name = ?, custom_name_key = 'bad-b', deleted_at = NULL, updated_at = ? WHERE id = ?`,
+        'Cafe\u0301  Cess',
+        cStamp,
+        cB.id,
+      );
+      await activeTestDb!.runAsync(
+        `INSERT INTO sync_outbox (id, workspace_user_id, entity_type, entity_id, operation, local_updated_at, status, retry_count, next_retry_at, last_error, created_at)
+         VALUES ('ob-cswap-1', 'user-tax-rpc', 'transaction_tax', ?, 'upsert', ?, 'pending', 0, NULL, NULL, ?),
+                ('ob-cswap-2', 'user-tax-rpc', 'transaction_tax', ?, 'upsert', ?, 'pending', 0, NULL, NULL, ?)`,
+        cA.id,
+        cStamp,
+        cStamp,
+        cB.id,
+        cStamp,
+        cStamp,
+      );
+      remoteState.replaceTaxRpcCalls = [];
+      expect((await runSyncCycle('user-tax-rpc')).status).toBe('synced');
+      expect(remoteState.replaceTaxRpcCalls.length).toBe(1);
+      expect(
+        remoteState.tables.transaction_taxes.find((r) => r.id === cA.id)?.custom_name_key,
+      ).toBe('surcharge');
+      expect(
+        remoteState.tables.transaction_taxes.find((r) => r.id === cB.id)?.custom_name,
+      ).toBe('Caf\u00e9 Cess');
+      expect(
+        remoteState.tables.transaction_taxes.find((r) => r.id === cB.id)?.custom_name_key,
+      ).toBe('caf\u00e9 cess');
+
+      // 5. 3-way cycle swap (cgst -> sgst -> igst -> cgst)
+      const txCycle = await repositories.transactions.create({
+        type: 'expense',
+        title: 'Cycle Tx',
+        amountMinor: 9000,
+        currencyCode: 'INR',
+        categoryId: 'cat-exp-food',
+        categoryNameSnapshot: 'Food & Drink',
+        paymentMethodId: 'pm-upi',
+        paymentMethod: 'UPI',
+        transactionDate: '2026-12-12',
+        taxComponents: [
+          { taxType: 'cgst', amountMinor: 300 },
+          { taxType: 'sgst', amountMinor: 300 },
+          { taxType: 'igst', amountMinor: 300 },
+        ],
+      });
+      expect((await runSyncCycle('user-tax-rpc')).status).toBe('synced');
+      const cy1 = txCycle.taxComponents!.find((c) => c.taxType === 'cgst')!;
+      const cy2 = txCycle.taxComponents!.find((c) => c.taxType === 'sgst')!;
+      const cy3 = txCycle.taxComponents!.find((c) => c.taxType === 'igst')!;
+      const cyStamp = '2026-12-22T00:00:00.000Z';
+      await activeTestDb!.runAsync(
+        `UPDATE transaction_taxes SET deleted_at = ?, updated_at = ? WHERE id IN (?, ?, ?)`,
+        cyStamp,
+        cyStamp,
+        cy1.id,
+        cy2.id,
+        cy3.id,
+      );
+      await activeTestDb!.runAsync(
+        `UPDATE transaction_taxes SET tax_type = 'sgst', deleted_at = NULL, updated_at = ? WHERE id = ?`,
+        cyStamp,
+        cy1.id,
+      );
+      await activeTestDb!.runAsync(
+        `UPDATE transaction_taxes SET tax_type = 'igst', deleted_at = NULL, updated_at = ? WHERE id = ?`,
+        cyStamp,
+        cy2.id,
+      );
+      await activeTestDb!.runAsync(
+        `UPDATE transaction_taxes SET tax_type = 'cgst', deleted_at = NULL, updated_at = ? WHERE id = ?`,
+        cyStamp,
+        cy3.id,
+      );
+      await activeTestDb!.runAsync(
+        `INSERT INTO sync_outbox (id, workspace_user_id, entity_type, entity_id, operation, local_updated_at, status, retry_count, next_retry_at, last_error, created_at)
+         VALUES ('ob-cy-1', 'user-tax-rpc', 'transaction_tax', ?, 'upsert', ?, 'pending', 0, NULL, NULL, '2020-01-01T00:00:00.000Z'),
+                ('ob-cy-2', 'user-tax-rpc', 'transaction_tax', ?, 'upsert', ?, 'pending', 0, NULL, NULL, '2025-01-01T00:00:00.000Z'),
+                ('ob-cy-3', 'user-tax-rpc', 'transaction_tax', ?, 'upsert', ?, 'pending', 0, NULL, NULL, '2025-01-02T00:00:00.000Z')`,
+        cy1.id,
+        cyStamp,
+        cy2.id,
+        cyStamp,
+        cy3.id,
+        cyStamp,
+      );
+      // Force cross-batch split with 105 filler tags between ob-cy-1 and ob-cy-2/3
+      for (let i = 0; i < 105; i += 1) {
+        const tag = await repositories.tags.create({ name: `TaxFiller-${i}`, color: '#10B981' });
+        await activeTestDb!.runAsync(
+          `UPDATE sync_outbox SET created_at = ? WHERE entity_type = 'tag' AND entity_id = ?`,
+          `2021-01-01T00:01:${String(i).padStart(2, '0')}.000Z`,
+          tag.id,
+        );
+      }
+      remoteState.replaceTaxRpcCalls = [];
+      expect((await runSyncCycle('user-tax-rpc')).status).toBe('synced');
+      expect(remoteState.replaceTaxRpcCalls.length).toBe(1);
+      expect(remoteState.tables.transaction_taxes.find((r) => r.id === cy1.id)?.tax_type).toBe('sgst');
+      expect(remoteState.tables.transaction_taxes.find((r) => r.id === cy2.id)?.tax_type).toBe('igst');
+      expect(remoteState.tables.transaction_taxes.find((r) => r.id === cy3.id)?.tax_type).toBe('cgst');
+
+      // 6. Parent amount reduction + tax replacement atomically in one RPC call (with metadata retry)
+      const txShrink = await repositories.transactions.create({
+        type: 'expense',
+        title: 'Before Shrink',
+        amountMinor: 10000,
+        currencyCode: 'INR',
+        categoryId: 'cat-exp-food',
+        categoryNameSnapshot: 'Food & Drink',
+        paymentMethodId: 'pm-upi',
+        paymentMethod: 'UPI',
+        transactionDate: '2026-12-13',
+        taxComponents: [{ taxType: 'cgst', amountMinor: 4000 }],
+      });
+      expect((await runSyncCycle('user-tax-rpc')).status).toBe('synced');
+      const shrinkTaxId = txShrink.taxComponents![0]!.id;
+      await repositories.transactions.update(txShrink.id, {
+        title: 'After Shrink',
+        amountMinor: 2000,
+        taxComponents: [{ id: shrinkTaxId, taxType: 'cgst', amountMinor: 500 }],
+      });
+      remoteState.replaceTaxRpcCalls = [];
+      expect((await runSyncCycle('user-tax-rpc')).status).toBe('synced');
+      expect(remoteState.replaceTaxRpcCalls.length).toBe(1);
+      expect(remoteState.replaceTaxRpcCalls[0]!.args.p_new_amount_minor).toBe(2000);
+      expect(remoteState.replaceTaxRpcCalls[0]!.args.p_new_type).toBe('expense');
+      const remoteShrinkTx = remoteState.tables.transactions.find((r) => r.id === txShrink.id)!;
+      expect(remoteShrinkTx.amount_minor).toBe(2000);
+      expect(remoteShrinkTx.title).toBe('After Shrink');
+      expect(
+        remoteState.tables.transaction_taxes.find((r) => r.id === shrinkTaxId)?.amount_minor,
+      ).toBe(500);
+
+      // 7. Ordinary single-row add uses .upsert(...) and preserves concurrent remote sibling
+      remoteState.tables.transaction_taxes.push({
+        user_id: 'user-tax-rpc',
+        id: 'tax-remote-concurrent',
+        transaction_id: txShrink.id,
+        tax_type: 'sgst',
+        custom_name: null,
+        custom_name_key: null,
+        amount_minor: 200,
+        sort_order: 1,
+        deleted_at: null,
+        created_at: '2026-12-13T05:00:00.000Z',
+        updated_at: '2026-12-13T05:00:00.000Z',
+        server_updated_at: '2026-12-13T05:00:00.000Z',
+      });
+      await activeTestDb!.runAsync(
+        `INSERT INTO transaction_taxes (id, transaction_id, tax_type, custom_name, custom_name_key, amount_minor, sort_order, deleted_at, created_at, updated_at)
+         VALUES ('tax-local-single', ?, 'igst', NULL, NULL, 100, 2, NULL, '2026-12-13T06:00:00.000Z', '2026-12-13T06:00:00.000Z')`,
+        txShrink.id,
+      );
+      await activeTestDb!.runAsync(
+        `INSERT INTO sync_outbox (id, workspace_user_id, entity_type, entity_id, operation, local_updated_at, status, retry_count, next_retry_at, last_error, created_at)
+         VALUES ('ob-single-1', 'user-tax-rpc', 'transaction_tax', 'tax-local-single', 'upsert', '2026-12-13T06:00:00.000Z', 'pending', 0, NULL, NULL, '2026-12-13T06:00:00.000Z')`,
+      );
+      remoteState.replaceTaxRpcCalls = [];
+      remoteState.taxUpsertCalls = [];
+      expect((await runSyncCycle('user-tax-rpc')).status).toBe('synced');
+      expect(remoteState.replaceTaxRpcCalls.length).toBe(0);
+      expect(remoteState.taxUpsertCalls.length).toBe(1);
+      expect(
+        remoteState.tables.transaction_taxes.find(
+          (r) => r.id === 'tax-remote-concurrent' && !r.deleted_at,
+        ),
+      ).toBeTruthy();
+      expect(
+        remoteState.tables.transaction_taxes.find(
+          (r) => r.id === 'tax-local-single' && !r.deleted_at,
+        ),
+      ).toBeTruthy();
+
+      // 8. Idempotent retry after transient 503 failure preserves exact IDs and created_at
+      const txRetry = await repositories.transactions.create({
+        type: 'expense',
+        title: 'Retry Tx',
+        amountMinor: 4000,
+        currencyCode: 'INR',
+        categoryId: 'cat-exp-food',
+        categoryNameSnapshot: 'Food & Drink',
+        paymentMethodId: 'pm-upi',
+        paymentMethod: 'UPI',
+        transactionDate: '2026-12-14',
+        taxComponents: [
+          { taxType: 'cgst', amountMinor: 200 },
+          { taxType: 'sgst', amountMinor: 200 },
+        ],
+      });
+      const rA = txRetry.taxComponents![0]!;
+      let failedOnce = false;
+      remoteState.replaceTaxRpcErrorHandler = () => {
+        if (!failedOnce) {
+          failedOnce = true;
+          return { status: 503, message: 'Service Unavailable' };
+        }
+        return null;
+      };
+      expect((await runSyncCycle('user-tax-rpc')).status).toBe('error');
+      await activeTestDb!.runAsync(`UPDATE sync_outbox SET next_retry_at = NULL`);
+      remoteState.replaceTaxRpcErrorHandler = null;
+      expect((await runSyncCycle('user-tax-rpc')).status).toBe('synced');
+      const retryRemoteA = remoteState.tables.transaction_taxes.find((r) => r.id === rA.id)!;
+      expect(retryRemoteA.created_at).toBe(rA.createdAt);
+      expect(retryRemoteA.amount_minor).toBe(200);
+
+      // 9. Missing RPC (PGRST202) defers outbox items cleanly without retry_count increment or conflict
+      const txDefer = await repositories.transactions.create({
+        type: 'expense',
+        title: 'Defer Tx',
+        amountMinor: 3000,
+        currencyCode: 'INR',
+        categoryId: 'cat-exp-food',
+        categoryNameSnapshot: 'Food & Drink',
+        paymentMethodId: 'pm-upi',
+        paymentMethod: 'UPI',
+        transactionDate: '2026-12-15',
+        taxComponents: [
+          { taxType: 'cgst', amountMinor: 100 },
+          { taxType: 'sgst', amountMinor: 100 },
+        ],
+      });
+      remoteState.simulateMissingReplaceTaxRpc = true;
+      const deferRes = await runSyncCycle('user-tax-rpc');
+      expect(deferRes.status).toBe('synced');
+      remoteState.simulateMissingReplaceTaxRpc = false;
+      const deferredRows = await activeTestDb!.getAllAsync<{
+        status: string;
+        retry_count: number;
+        next_retry_at: string | null;
+      }>(
+        `SELECT status, retry_count, next_retry_at FROM sync_outbox WHERE entity_type = 'transaction_tax' AND entity_id IN (?, ?)`,
+        txDefer.taxComponents![0]!.id,
+        txDefer.taxComponents![1]!.id,
+      );
+      expect(deferredRows.length).toBe(2);
+      expect(deferredRows.every((r) => r.status === 'pending' && r.retry_count === 0 && Boolean(r.next_retry_at))).toBe(true);
+      expect(((await repositories.sync.getOpenSyncConflicts?.()) ?? []).length).toBe(0);
+
+      // Clear deferred items by completing sync once RPC returns
+      await activeTestDb!.runAsync(`UPDATE sync_outbox SET next_retry_at = NULL`);
+      expect((await runSyncCycle('user-tax-rpc')).status).toBe('synced');
+
+      // 10. Partial failure isolation: txOk succeeds & clears outbox while txFail hits transient 503
+      const txOk = await repositories.transactions.create({
+        type: 'expense',
+        title: 'Partial OK',
+        amountMinor: 2000,
+        currencyCode: 'INR',
+        categoryId: 'cat-exp-food',
+        categoryNameSnapshot: 'Food & Drink',
+        paymentMethodId: 'pm-upi',
+        paymentMethod: 'UPI',
+        transactionDate: '2026-12-16',
+        taxComponents: [
+          { taxType: 'cgst', amountMinor: 100 },
+          { taxType: 'sgst', amountMinor: 100 },
+        ],
+      });
+      const txFail = await repositories.transactions.create({
+        type: 'expense',
+        title: 'Partial Fail',
+        amountMinor: 2000,
+        currencyCode: 'INR',
+        categoryId: 'cat-exp-food',
+        categoryNameSnapshot: 'Food & Drink',
+        paymentMethodId: 'pm-upi',
+        paymentMethod: 'UPI',
+        transactionDate: '2026-12-17',
+        taxComponents: [
+          { taxType: 'cgst', amountMinor: 150 },
+          { taxType: 'sgst', amountMinor: 150 },
+        ],
+      });
+      remoteState.replaceTaxRpcErrorHandler = (args) =>
+        args.p_transaction_id === txFail.id
+          ? { status: 503, message: 'Temporary failure on txFail' }
+          : null;
+      const partialRes = await runSyncCycle('user-tax-rpc');
+      expect(partialRes.status).toBe('error');
+      remoteState.replaceTaxRpcErrorHandler = null;
+      // txOk outbox cleared & persisted remotely; txFail marked failed with retry backoff
+      const okRemaining = await activeTestDb!.getAllAsync<{ id: string }>(
+        `SELECT id FROM sync_outbox WHERE entity_type = 'transaction_tax' AND entity_id IN (?, ?)`,
+        txOk.taxComponents![0]!.id,
+        txOk.taxComponents![1]!.id,
+      );
+      const failStatuses = await activeTestDb!.getAllAsync<{ status: string; retry_count: number }>(
+        `SELECT status, retry_count FROM sync_outbox WHERE entity_type = 'transaction_tax' AND entity_id IN (?, ?)`,
+        txFail.taxComponents![0]!.id,
+        txFail.taxComponents![1]!.id,
+      );
+      expect(okRemaining.length).toBe(0);
+      expect(failStatuses.length).toBe(2);
+      expect(failStatuses.every((r) => r.status === 'failed' && r.retry_count === 1)).toBe(true);
+
+      // 11. Permanent conflict on replace_transaction_taxes records durable conflict without dropping data
+      remoteState.replaceTaxRpcErrorHandler = (args) =>
+        args.p_transaction_id === txFail.id
+          ? { code: 'P0001', message: 'Combined tax amount exceeds transaction total' }
+          : null;
+      await activeTestDb!.runAsync(`UPDATE sync_outbox SET next_retry_at = NULL`);
+      const conflictRes = await runSyncCycle('user-tax-rpc');
+      expect(conflictRes.status).toBe('synced');
+      remoteState.replaceTaxRpcErrorHandler = null;
+      const conflicts = (await repositories.sync.getOpenSyncConflictsForTransaction?.(txFail.id)) ?? [];
+      expect(conflicts.length).toBe(1);
+      expect(conflicts[0]!.direction).toBe('push_rejected');
+      expect(conflicts[0]!.reasonCode).toBe('tax_sum_exceeds_total');
+      expect(conflicts[0]!.localPayload.taxComponents.length).toBe(2);
+
+      // 12. Two active parents hitting tax-guard in same batch only claim their own tax outbox items
+      const txMultiA = await repositories.transactions.create({
+        type: 'expense',
+        title: 'Multi A',
+        amountMinor: 5000,
+        currencyCode: 'INR',
+        categoryId: 'cat-exp-food',
+        categoryNameSnapshot: 'Food & Drink',
+        paymentMethodId: 'pm-upi',
+        paymentMethod: 'UPI',
+        transactionDate: '2026-12-18',
+        taxComponents: [{ taxType: 'cgst', amountMinor: 2000 }],
+      });
+      const txMultiB = await repositories.transactions.create({
+        type: 'expense',
+        title: 'Multi B',
+        amountMinor: 5000,
+        currencyCode: 'INR',
+        categoryId: 'cat-exp-food',
+        categoryNameSnapshot: 'Food & Drink',
+        paymentMethodId: 'pm-upi',
+        paymentMethod: 'UPI',
+        transactionDate: '2026-12-19',
+        taxComponents: [{ taxType: 'sgst', amountMinor: 2500 }],
+      });
+      expect((await runSyncCycle('user-tax-rpc')).status).toBe('synced');
+      await repositories.transactions.update(txMultiA.id, {
+        amountMinor: 1000,
+        taxComponents: [{ id: txMultiA.taxComponents![0]!.id, taxType: 'cgst', amountMinor: 400 }],
+      });
+      await repositories.transactions.update(txMultiB.id, {
+        amountMinor: 1500,
+        taxComponents: [{ id: txMultiB.taxComponents![0]!.id, taxType: 'sgst', amountMinor: 600 }],
+      });
+      remoteState.replaceTaxRpcCalls = [];
+      expect((await runSyncCycle('user-tax-rpc')).status).toBe('synced');
+      expect(remoteState.replaceTaxRpcCalls.length).toBe(2);
+      const multiACall = remoteState.replaceTaxRpcCalls.find(
+        (c) => c.args.p_transaction_id === txMultiA.id,
+      )!;
+      const multiBCall = remoteState.replaceTaxRpcCalls.find(
+        (c) => c.args.p_transaction_id === txMultiB.id,
+      )!;
+      expect(multiACall.args.p_new_amount_minor).toBe(1000);
+      expect(multiBCall.args.p_new_amount_minor).toBe(1500);
+      expect((multiACall.args.p_components as Record<string, unknown>[]).map((c) => c.id)).toEqual([
+        txMultiA.taxComponents![0]!.id,
+      ]);
+      expect((multiBCall.args.p_components as Record<string, unknown>[]).map((c) => c.id)).toEqual([
+        txMultiB.taxComponents![0]!.id,
+      ]);
+    } finally {
+      process.env.EXPO_PUBLIC_SUPABASE_URL = prevUrl;
+      process.env.EXPO_PUBLIC_SUPABASE_PUBLISHABLE_KEY = prevKey;
+    }
+  });
+
+  test('Gate B Revision: optimistic concurrency protects against silent deletion on concurrent remote tax changes', async () => {
+    const prevUrl = process.env.EXPO_PUBLIC_SUPABASE_URL;
+    const prevKey = process.env.EXPO_PUBLIC_SUPABASE_PUBLISHABLE_KEY;
+    process.env.EXPO_PUBLIC_SUPABASE_URL = 'https://abcxyz.supabase.co';
+    process.env.EXPO_PUBLIC_SUPABASE_PUBLISHABLE_KEY = 'sb_publishable_real_12345';
+
+    try {
+      const { buildExpectedActiveTaxIds } = await import('@/services/sync/syncEngine');
+
+      // 1. Unit tests for buildExpectedActiveTaxIds
+      expect(
+        buildExpectedActiveTaxIds(
+          ['synced-edited', 'synced-tombstoned'],
+          [
+            {
+              id: 'synced-edited',
+              transactionId: 'tx-u',
+              taxType: 'cgst',
+              customName: null,
+              customNameKey: null,
+              amountMinor: 100,
+              sortOrder: 0,
+              deletedAt: null,
+              createdAt: '2026-12-01T00:00:00.000Z',
+              updatedAt: '2026-12-02T00:00:00.000Z',
+            },
+            {
+              id: 'synced-tombstoned',
+              transactionId: 'tx-u',
+              taxType: 'sgst',
+              customName: null,
+              customNameKey: null,
+              amountMinor: 100,
+              sortOrder: 1,
+              deletedAt: '2026-12-02T00:00:00.000Z',
+              createdAt: '2026-12-01T00:00:00.000Z',
+              updatedAt: '2026-12-02T00:00:00.000Z',
+            },
+            {
+              id: 'new-unsynced-local',
+              transactionId: 'tx-u',
+              taxType: 'igst',
+              customName: null,
+              customNameKey: null,
+              amountMinor: 50,
+              sortOrder: 2,
+              deletedAt: null,
+              createdAt: '2026-12-02T00:00:00.000Z',
+              updatedAt: '2026-12-02T00:00:00.000Z',
+            },
+            {
+              id: 'pre-baseline-active',
+              transactionId: 'tx-u',
+              taxType: 'other',
+              customName: 'Cess',
+              customNameKey: 'cess',
+              amountMinor: 25,
+              sortOrder: 3,
+              deletedAt: null,
+              createdAt: '2026-12-01T00:00:00.000Z',
+              updatedAt: '2026-12-01T00:00:00.000Z',
+            },
+            {
+              id: 'old-synced-tombstone',
+              transactionId: 'tx-u',
+              taxType: 'other',
+              customName: 'Old',
+              customNameKey: 'old',
+              amountMinor: 10,
+              sortOrder: 4,
+              deletedAt: '2026-12-01T00:00:00.000Z',
+              createdAt: '2026-12-01T00:00:00.000Z',
+              updatedAt: '2026-12-01T00:00:00.000Z',
+            },
+          ],
+          new Set(['synced-edited', 'synced-tombstoned', 'new-unsynced-local']),
+        ),
+      ).toEqual(['pre-baseline-active', 'synced-edited', 'synced-tombstoned']);
+
+      // 2. Link authenticated user
+      remoteState.sessionUser = { id: 'user-tax-occ', email: 'occ@example.com' };
+      expect(
+        (await linkLocalWorkspaceToUser({ userId: 'user-tax-occ', email: 'occ@example.com' }))
+          .status,
+      ).toBe('synced');
+
+      // 3. Direct RPC guard rejects NULL / blank p_expected_active_ids without touching rows
+      const mockClient = createMockSupabaseClient();
+      const txBase = await repositories.transactions.create({
+        type: 'expense',
+        title: 'OCC Base Tx',
+        amountMinor: 10000,
+        currencyCode: 'INR',
+        categoryId: 'cat-exp-food',
+        categoryNameSnapshot: 'Food & Drink',
+        paymentMethodId: 'pm-upi',
+        paymentMethod: 'UPI',
+        transactionDate: '2026-12-20',
+        taxComponents: [
+          { taxType: 'cgst', amountMinor: 500 },
+          { taxType: 'sgst', amountMinor: 600 },
+        ],
+      });
+      expect((await runSyncCycle('user-tax-occ')).status).toBe('synced');
+      const baseA = txBase.taxComponents!.find((c) => c.taxType === 'cgst')!;
+      const baseB = txBase.taxComponents!.find((c) => c.taxType === 'sgst')!;
+
+      const nullExpectedErr = await mockClient.rpc('replace_transaction_taxes', {
+        p_transaction_id: txBase.id,
+        p_components: [],
+        p_expected_active_ids: null,
+      });
+      expect(nullExpectedErr.error?.code).toBe('P0001');
+      const blankExpectedErr = await mockClient.rpc('replace_transaction_taxes', {
+        p_transaction_id: txBase.id,
+        p_components: [],
+        p_expected_active_ids: ['   '],
+      });
+      expect(blankExpectedErr.error?.code).toBe('P0001');
+      expect(
+        remoteState.tables.transaction_taxes.filter(
+          (r) => r.transaction_id === txBase.id && !r.deleted_at,
+        ).length,
+      ).toBe(2);
+
+      // 4. Device B adds IGST remotely; Device A (stale baseline) swaps CGST <-> SGST.
+      // First RPC MUST reject with TAX_SNAPSHOT_MISMATCH with zero remote writes;
+      // syncEngine pulls & merges IGST, then retries ONCE preserving IGST, IDs, and created_at.
+      const remoteIgstId = 'tax-device-b-igst';
+      const remoteIgstStamp = '2027-01-02T01:00:00.000Z';
+      remoteState.tables.transaction_taxes.push({
+        user_id: 'user-tax-occ',
+        id: remoteIgstId,
+        transaction_id: txBase.id,
+        tax_type: 'igst',
+        custom_name: null,
+        custom_name_key: null,
+        amount_minor: 400,
+        sort_order: 2,
+        deleted_at: null,
+        created_at: remoteIgstStamp,
+        updated_at: remoteIgstStamp,
+        server_updated_at: remoteIgstStamp,
+      });
+
+      const swapStamp = '2027-01-02T02:00:00.000Z';
+      await activeTestDb!.runAsync(
+        `UPDATE transaction_taxes SET deleted_at = ?, updated_at = ? WHERE id IN (?, ?)`,
+        swapStamp,
+        swapStamp,
+        baseA.id,
+        baseB.id,
+      );
+      await activeTestDb!.runAsync(
+        `UPDATE transaction_taxes SET tax_type = 'sgst', sort_order = 1, deleted_at = NULL, updated_at = ? WHERE id = ?`,
+        swapStamp,
+        baseA.id,
+      );
+      await activeTestDb!.runAsync(
+        `UPDATE transaction_taxes SET tax_type = 'cgst', sort_order = 0, deleted_at = NULL, updated_at = ? WHERE id = ?`,
+        swapStamp,
+        baseB.id,
+      );
+      await activeTestDb!.runAsync(
+        `INSERT INTO sync_outbox (id, workspace_user_id, entity_type, entity_id, operation, local_updated_at, status, retry_count, next_retry_at, last_error, created_at)
+         VALUES ('ob-occ-swap-1', 'user-tax-occ', 'transaction_tax', ?, 'upsert', ?, 'pending', 0, NULL, NULL, ?),
+                ('ob-occ-swap-2', 'user-tax-occ', 'transaction_tax', ?, 'upsert', ?, 'pending', 0, NULL, NULL, ?)`,
+        baseA.id,
+        swapStamp,
+        swapStamp,
+        baseB.id,
+        swapStamp,
+        swapStamp,
+      );
+
+      remoteState.replaceTaxRpcCalls = [];
+      const occSwapRes = await runSyncCycle('user-tax-occ');
+      expect(occSwapRes.error).toBeUndefined();
+      expect(occSwapRes.status).toBe('synced');
+      expect(remoteState.replaceTaxRpcCalls.length).toBe(2);
+      expect(remoteState.replaceTaxRpcCalls[0]!.args.p_expected_active_ids).toEqual(
+        [baseA.id, baseB.id].sort(),
+      );
+      expect(remoteState.replaceTaxRpcCalls[1]!.args.p_expected_active_ids).toEqual(
+        [baseA.id, baseB.id, remoteIgstId].sort(),
+      );
+
+      const remoteAfterSwap = remoteState.tables.transaction_taxes.filter(
+        (r) => r.transaction_id === txBase.id && !r.deleted_at,
+      );
+      expect(remoteAfterSwap.length).toBe(3);
+      expect(remoteAfterSwap.find((r) => r.id === baseA.id)?.tax_type).toBe('sgst');
+      expect(remoteAfterSwap.find((r) => r.id === baseA.id)?.created_at).toBe(baseA.createdAt);
+      expect(remoteAfterSwap.find((r) => r.id === baseB.id)?.tax_type).toBe('cgst');
+      expect(remoteAfterSwap.find((r) => r.id === remoteIgstId)?.amount_minor).toBe(400);
+      expect(remoteAfterSwap.find((r) => r.id === remoteIgstId)?.created_at).toBe(remoteIgstStamp);
+
+      // 5. Concurrent insertion conflict (combined sum > parent total):
+      // Device B adds custom Cess 8000 while Device A swaps/shrinks parent to 2000 with CGST 500 + SGST 600.
+      // Client must NOT delete Device B's row or auto-retry; must persist conflict + preserve outbox.
+      const txSumConflict = await repositories.transactions.create({
+        type: 'expense',
+        title: 'OCC Sum Conflict',
+        amountMinor: 10000,
+        currencyCode: 'INR',
+        categoryId: 'cat-exp-food',
+        categoryNameSnapshot: 'Food & Drink',
+        paymentMethodId: 'pm-upi',
+        paymentMethod: 'UPI',
+        transactionDate: '2026-12-22',
+        taxComponents: [
+          { taxType: 'cgst', amountMinor: 500 },
+          { taxType: 'sgst', amountMinor: 600 },
+        ],
+      });
+      expect((await runSyncCycle('user-tax-occ')).status).toBe('synced');
+      const scA = txSumConflict.taxComponents!.find((c) => c.taxType === 'cgst')!;
+      const scB = txSumConflict.taxComponents!.find((c) => c.taxType === 'sgst')!;
+
+      const remoteCessId = 'tax-device-b-cess-huge';
+      remoteState.tables.transaction_taxes.push({
+        user_id: 'user-tax-occ',
+        id: remoteCessId,
+        transaction_id: txSumConflict.id,
+        tax_type: 'other',
+        custom_name: 'Luxury Cess',
+        custom_name_key: 'luxury cess',
+        amount_minor: 8000,
+        sort_order: 2,
+        deleted_at: null,
+        created_at: '2027-01-03T01:00:00.000Z',
+        updated_at: '2027-01-03T01:00:00.000Z',
+        server_updated_at: '2027-01-03T01:00:00.000Z',
+      });
+
+      await repositories.transactions.update(txSumConflict.id, {
+        amountMinor: 2000,
+        taxComponents: [
+          { id: scA.id, taxType: 'cgst', amountMinor: 400 },
+          { id: scB.id, taxType: 'sgst', amountMinor: 400 },
+        ],
+      });
+
+      remoteState.replaceTaxRpcCalls = [];
+      const sumConflictRes = await runSyncCycle('user-tax-occ');
+      expect(sumConflictRes.status).toBe('error');
+      // Only the rejected first RPC ran — client refused unsafe retry!
+      expect(remoteState.replaceTaxRpcCalls.length).toBe(1);
+      // Remote Luxury Cess and parent amount remain completely untouched
+      expect(
+        remoteState.tables.transactions.find((r) => r.id === txSumConflict.id)?.amount_minor,
+      ).toBe(10000);
+      expect(
+        remoteState.tables.transaction_taxes.find((r) => r.id === remoteCessId && !r.deleted_at),
+      ).toBeTruthy();
+      // Durable conflict recorded AND original tax outbox items preserved as failed
+      const scConflicts =
+        (await repositories.sync.getOpenSyncConflictsForTransaction?.(txSumConflict.id)) ?? [];
+      expect(scConflicts.length).toBe(1);
+      expect(scConflicts[0]!.reasonCode).toBe('tax_sum_exceeds_total');
+      const scOutbox = await activeTestDb!.getAllAsync<{ status: string; retry_count: number }>(
+        `SELECT status, retry_count FROM sync_outbox WHERE entity_type = 'transaction_tax' AND entity_id IN (?, ?)`,
+        scA.id,
+        scB.id,
+      );
+      expect(scOutbox.length).toBe(2);
+      expect(scOutbox.every((o) => o.status === 'failed' && o.retry_count === 1)).toBe(true);
+
+      // 6. Second consecutive TAX_SNAPSHOT_MISMATCH on retry (3-way concurrent write):
+      // preserves outbox items with backoff and stops after exactly one retry (no loop).
+      const txThreeWay = await repositories.transactions.create({
+        type: 'expense',
+        title: 'OCC 3-Way',
+        amountMinor: 10000,
+        currencyCode: 'INR',
+        categoryId: 'cat-exp-food',
+        categoryNameSnapshot: 'Food & Drink',
+        paymentMethodId: 'pm-upi',
+        paymentMethod: 'UPI',
+        transactionDate: '2026-12-23',
+        taxComponents: [
+          { taxType: 'cgst', amountMinor: 300 },
+          { taxType: 'sgst', amountMinor: 300 },
+        ],
+      });
+      expect((await runSyncCycle('user-tax-occ')).status).toBe('synced');
+      const twA = txThreeWay.taxComponents!.find((c) => c.taxType === 'cgst')!;
+      const twB = txThreeWay.taxComponents!.find((c) => c.taxType === 'sgst')!;
+      await repositories.transactions.update(txThreeWay.id, {
+        taxComponents: [
+          { id: twA.id, taxType: 'cgst', amountMinor: 350 },
+          { id: twB.id, taxType: 'sgst', amountMinor: 350 },
+        ],
+      });
+      remoteState.replaceTaxRpcCalls = [];
+      remoteState.replaceTaxRpcErrorHandler = (args) =>
+        args.p_transaction_id === txThreeWay.id
+          ? {
+              code: '40001',
+              message: 'TAX_SNAPSHOT_MISMATCH: Active remote tax components changed concurrently',
+            }
+          : null;
+      const threeWayRes = await runSyncCycle('user-tax-occ');
+      expect(threeWayRes.status).toBe('error');
+      remoteState.replaceTaxRpcErrorHandler = null;
+      const twCalls = remoteState.replaceTaxRpcCalls.filter(
+        (c) => c.args.p_transaction_id === txThreeWay.id,
+      );
+      expect(twCalls.length).toBe(2);
+      const twOutbox = await activeTestDb!.getAllAsync<{ status: string; retry_count: number }>(
+        `SELECT status, retry_count FROM sync_outbox WHERE entity_type = 'transaction_tax' AND entity_id IN (?, ?)`,
+        twA.id,
+        twB.id,
+      );
+      expect(twOutbox.length).toBe(2);
+      expect(twOutbox.every((o) => o.status === 'failed' && o.retry_count === 1)).toBe(true);
+
+      // 7. Remote tombstone winning LWW during snapshot_mismatch retry is NOT resurrected
+      const txTomb = await repositories.transactions.create({
+        type: 'expense',
+        title: 'OCC Remote Tombstone',
+        amountMinor: 10000,
+        currencyCode: 'INR',
+        categoryId: 'cat-exp-food',
+        categoryNameSnapshot: 'Food & Drink',
+        paymentMethodId: 'pm-upi',
+        paymentMethod: 'UPI',
+        transactionDate: '2026-12-24',
+        taxComponents: [
+          { taxType: 'cgst', amountMinor: 200 },
+          { taxType: 'sgst', amountMinor: 200 },
+        ],
+      });
+      expect((await runSyncCycle('user-tax-occ')).status).toBe('synced');
+      const tbA = txTomb.taxComponents!.find((c) => c.taxType === 'cgst')!;
+      const tbB = txTomb.taxComponents!.find((c) => c.taxType === 'sgst')!;
+      const tombFuture = '2099-01-01T00:00:00.000Z';
+      remoteState.tables.transaction_taxes = remoteState.tables.transaction_taxes.map((r) =>
+        r.id === tbB.id
+          ? {
+              ...r,
+              deleted_at: tombFuture,
+              updated_at: tombFuture,
+              server_updated_at: tombFuture,
+            }
+          : r,
+      );
+      await repositories.transactions.update(txTomb.id, {
+        taxComponents: [
+          { id: tbA.id, taxType: 'cgst', amountMinor: 250 },
+          { id: tbB.id, taxType: 'sgst', amountMinor: 250 },
+        ],
+      });
+      remoteState.replaceTaxRpcCalls = [];
+      const tombRes = await runSyncCycle('user-tax-occ');
+      expect(tombRes.status).toBe('synced');
+      const tombCalls = remoteState.replaceTaxRpcCalls.filter(
+        (c) => c.args.p_transaction_id === txTomb.id,
+      );
+      expect(tombCalls.length).toBe(2);
+      // tbB must stay tombstoned remotely (not resurrected by stale initialComponents)
+      expect(
+        remoteState.tables.transaction_taxes.find((r) => r.id === tbB.id)?.deleted_at,
+      ).toBe(tombFuture);
+      expect(
+        remoteState.tables.transaction_taxes.find((r) => r.id === tbA.id)?.amount_minor,
+      ).toBe(250);
+    } finally {
+      process.env.EXPO_PUBLIC_SUPABASE_URL = prevUrl;
+      process.env.EXPO_PUBLIC_SUPABASE_PUBLISHABLE_KEY = prevKey;
+    }
+  });
 });
+

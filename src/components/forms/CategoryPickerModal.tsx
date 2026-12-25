@@ -26,6 +26,7 @@ interface CategoryPickerModalProps {
   categories: readonly Category[];
   selectedId: string | null;
   onSelect: (category: Category) => void;
+  onAddCategory?: () => void;
   onClose: () => void;
 }
 
@@ -35,6 +36,7 @@ export function CategoryPickerModal({
   categories,
   selectedId,
   onSelect,
+  onAddCategory,
   onClose,
 }: CategoryPickerModalProps) {
   const theme = useTheme();
@@ -71,23 +73,47 @@ export function CategoryPickerModal({
         </Pressable>
       </View>
 
-      <View
-        style={[
-          styles.searchBox,
-          { backgroundColor: theme.surfaceElevated, borderColor: theme.border },
-        ]}>
-        <Ionicons name="search" size={18} color={theme.textMuted} />
-        <TextInput
-          value={search}
-          onChangeText={setSearch}
-          placeholder="Search categories or subcategories..."
-          placeholderTextColor={theme.textMuted}
-          style={[styles.searchInput, { color: theme.text }]}
-          autoCorrect={false}
-        />
-        {search.length > 0 ? (
-          <Pressable onPress={() => setSearch('')} hitSlop={6}>
-            <Ionicons name="close-circle" size={18} color={theme.textMuted} />
+      <View style={styles.searchRow}>
+        <View
+          style={[
+            styles.searchBox,
+            { backgroundColor: theme.surfaceElevated, borderColor: theme.border },
+          ]}>
+          <Ionicons name="search" size={18} color={theme.textMuted} />
+          <TextInput
+            value={search}
+            onChangeText={setSearch}
+            placeholder="Search categories or subcategories..."
+            placeholderTextColor={theme.textMuted}
+            style={[styles.searchInput, { color: theme.text }]}
+            autoCorrect={false}
+          />
+          {search.length > 0 ? (
+            <Pressable
+              onPress={() => setSearch('')}
+              hitSlop={6}
+              accessibilityRole="button"
+              accessibilityLabel="Clear category search">
+              <Ionicons name="close-circle" size={18} color={theme.textMuted} />
+            </Pressable>
+          ) : null}
+        </View>
+        {onAddCategory ? (
+          <Pressable
+            onPress={() => {
+              setSearch('');
+              onClose();
+              onAddCategory();
+            }}
+            hitSlop={6}
+            accessibilityRole="button"
+            accessibilityLabel="Add new category"
+            style={({ pressed }) => [
+              styles.addCategoryButton,
+              { backgroundColor: theme.primary },
+              pressed && styles.pressed,
+            ]}>
+            <Ionicons name="add" size={22} color={theme.primaryText} />
           </Pressable>
         ) : null}
       </View>
@@ -163,7 +189,14 @@ const styles = StyleSheet.create({
     fontSize: 18,
     fontWeight: '700',
   },
+  searchRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: Spacing.two,
+    flexShrink: 0,
+  },
   searchBox: {
+    flex: 1,
     flexDirection: 'row',
     alignItems: 'center',
     gap: Spacing.two,
@@ -171,12 +204,22 @@ const styles = StyleSheet.create({
     borderWidth: 1,
     paddingHorizontal: Spacing.three - 2,
     minHeight: 42,
-    flexShrink: 0,
   },
   searchInput: {
     flex: 1,
     fontSize: 14,
     paddingVertical: 8,
+  },
+  addCategoryButton: {
+    width: 42,
+    height: 42,
+    borderRadius: Radius.md,
+    alignItems: 'center',
+    justifyContent: 'center',
+    flexShrink: 0,
+  },
+  pressed: {
+    opacity: 0.78,
   },
   list: {
     flexShrink: 1,

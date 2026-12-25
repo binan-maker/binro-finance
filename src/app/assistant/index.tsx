@@ -132,24 +132,16 @@ export default function MoneyAssistantScreen() {
       <AppHeader title="AI Money Assistant" showBack onBackPress={handleClose} />
 
       <View style={styles.heroSection}>
-        <View style={styles.heroTopRow}>
-          <View style={[styles.iconTile, { backgroundColor: theme.primarySoft }]}>
-            <Ionicons name="sparkles-outline" size={20} color={theme.primary} />
-          </View>
-          <View
-            style={[
-              styles.statusPill,
-              { backgroundColor: theme.primarySoft, borderColor: theme.primarySoft },
-            ]}>
-            <Text style={[styles.statusText, { color: theme.primary }]}>Coming Soon</Text>
-          </View>
+        <View
+          style={[
+            styles.statusPill,
+            { backgroundColor: theme.primarySoft, borderColor: theme.primarySoft },
+          ]}>
+          <Text style={[styles.statusText, { color: theme.primary }]}>Coming Soon</Text>
         </View>
 
         <Text style={[styles.headline, { color: theme.text }]}>
           Your money. Your words.
-        </Text>
-        <Text style={[styles.description, { color: theme.textSecondary }]}>
-          Describe your spending naturally. BinRo will help turn your everyday money descriptions into organised transactions.
         </Text>
       </View>
 
@@ -341,21 +333,10 @@ const styles = StyleSheet.create({
   },
   heroSection: {
     paddingHorizontal: Spacing.one,
-    paddingTop: Spacing.two,
-    paddingBottom: Spacing.one,
-    gap: Spacing.two + 4,
-  },
-  heroTopRow: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: Spacing.two + 2,
-  },
-  iconTile: {
-    width: 40,
-    height: 40,
-    borderRadius: Radius.md,
-    alignItems: 'center',
-    justifyContent: 'center',
+    paddingTop: Spacing.three,
+    paddingBottom: Spacing.two,
+    gap: Spacing.two,
+    alignItems: 'flex-start',
   },
   statusPill: {
     paddingHorizontal: Spacing.two + 4,
@@ -373,10 +354,6 @@ const styles = StyleSheet.create({
     lineHeight: 34,
     fontWeight: '700',
     letterSpacing: -0.4,
-  },
-  description: {
-    fontSize: 15,
-    lineHeight: 22,
   },
   surveyCard: {
     padding: Spacing.three + 2,

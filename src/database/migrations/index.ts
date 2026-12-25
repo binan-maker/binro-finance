@@ -15,6 +15,7 @@ import { v8Stage2TxAccountGuardsMigration } from './008_v8_stage2_tx_account_gua
 import { v9Stage3TransfersMigration } from './009_v9_stage3_transfers';
 import { v10Stage4SavingsPotsMigration } from './010_v10_stage4_savings_pots';
 import { v11Stage5PotSpendingMigration } from './011_v11_stage5_pot_spending';
+import { v12TransactionTaxesMigration } from './012_v12_transaction_taxes';
 import type { DatabaseMigration } from './types';
 
 export const MIGRATIONS: readonly DatabaseMigration[] = [
@@ -29,6 +30,7 @@ export const MIGRATIONS: readonly DatabaseMigration[] = [
   v9Stage3TransfersMigration,
   v10Stage4SavingsPotsMigration,
   v11Stage5PotSpendingMigration,
+  v12TransactionTaxesMigration,
 ];
 
 interface UserVersionRow {

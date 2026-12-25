@@ -23,8 +23,16 @@ import type {
   TagRow,
   TransactionRow,
   TransactionTagRow,
+  TransactionTaxRow,
   TransferRow,
 } from '@/types/database';
+import {
+  buildTaxCustomNameKey,
+  normalizeTaxCustomName,
+  RESERVED_TAX_TYPE_KEYS,
+  MAX_TAX_CUSTOM_NAME_KEY_LENGTH,
+  MAX_TAX_CUSTOM_NAME_LENGTH,
+} from '@/utils/tax';
 
 import {
   mapAccountRow,
@@ -36,6 +44,7 @@ import {
   mapSavingsPotRow,
   mapTagRow,
   mapTransactionRow,
+  mapTransactionTaxRow,
   mapTransferRow,
 } from './mappers';
 import { hasColumn, hasTable } from './schemaHelpers';
@@ -88,6 +97,14 @@ export class SQLiteBackupRepository implements IBackupRepository {
           'SELECT * FROM savings_pot_operations WHERE deleted_at IS NULL ORDER BY operation_date DESC, created_at DESC',
         )
       : [];
+    const hasTaxTable = await hasTable(db, 'transaction_taxes');
+    const txTaxRows = hasTaxTable
+      ? await db.getAllAsync<TransactionTaxRow>(
+          `SELECT * FROM transaction_taxes
+           WHERE deleted_at IS NULL
+           ORDER BY transaction_id ASC, sort_order ASC, created_at ASC, id ASC`,
+        )
+      : [];
     const txTagRows = await db.getAllAsync<TransactionTagRow>(
       'SELECT transaction_id, tag_id FROM transaction_tags WHERE deleted_at IS NULL',
     );
@@ -109,8 +126,10 @@ export class SQLiteBackupRepository implements IBackupRepository {
       }
     }
 
+    const mappedTaxes = txTaxRows.map(mapTransactionTaxRow);
+
     return {
-      schemaVersion: 9,
+      schemaVersion: 10,
       exportedAt: new Date().toISOString(),
       appVersion,
       settings,
@@ -128,6 +147,7 @@ export class SQLiteBackupRepository implements IBackupRepository {
           spendPotByTx.get(row.id) ?? null,
         ),
       ),
+      transactionTaxes: mappedTaxes,
       transfers: transferRows.map(mapTransferRow),
       savingsPotOperations: potOperationRows.map(mapSavingsPotOperationRow),
       notifications: notificationRows.map(mapNotificationRow),
@@ -158,6 +178,8 @@ export class SQLiteBackupRepository implements IBackupRepository {
       budgetsSkipped: 0,
       transactionsInserted: 0,
       transactionsSkipped: 0,
+      transactionTaxesInserted: 0,
+      transactionTaxesSkipped: 0,
     };
 
     const backupDefaultCurrency = payload.settings.currencyCode.trim().toUpperCase();
@@ -175,11 +197,22 @@ export class SQLiteBackupRepository implements IBackupRepository {
       'savings_pot_operations',
       'transaction_id',
     );
+    const hasTaxTable = await hasTable(db, 'transaction_taxes');
+    const hasConflictsTable = await hasTable(db, 'sync_conflicts');
 
     await runInSerializedTransaction(db, async () => {
       if (mode === 'replace') {
         await db.runAsync('DELETE FROM media_sync_map');
         await db.runAsync('DELETE FROM sync_outbox');
+        if (hasConflictsTable) {
+          await db.runAsync('DELETE FROM sync_conflicts');
+        }
+        if (await hasTable(db, 'transaction_tax_remote_active')) {
+          await db.runAsync('DELETE FROM transaction_tax_remote_active');
+        }
+        if (hasTaxTable) {
+          await db.runAsync('DELETE FROM transaction_taxes');
+        }
         if (hasPotOpsTable) {
           await db.runAsync('DELETE FROM savings_pot_operations');
         }
@@ -959,6 +992,111 @@ export class SQLiteBackupRepository implements IBackupRepository {
         }
       }
 
+      // 5a. Transaction tax components (v10 backups)
+      // Always recompute custom_name and custom_name_key — never trust incoming backup keys.
+      if (!hasTaxTable) {
+        result.transactionTaxesSkipped =
+          (result.transactionTaxesSkipped ?? 0) + (payload.transactionTaxes?.length ?? 0);
+      } else if (payload.transactionTaxes && payload.transactionTaxes.length > 0) {
+        for (const tax of payload.transactionTaxes) {
+          const txRow = await db.getFirstAsync<
+            Pick<TransactionRow, 'id' | 'type' | 'amount_minor' | 'deleted_at'>
+          >(
+            'SELECT id, type, amount_minor, deleted_at FROM transactions WHERE id = ? LIMIT 1',
+            tax.transactionId,
+          );
+          if (
+            !txRow ||
+            txRow.deleted_at !== null ||
+            (txRow.type !== 'income' && txRow.type !== 'expense') ||
+            !Number.isSafeInteger(tax.amountMinor) ||
+            tax.amountMinor < 0
+          ) {
+            result.transactionTaxesSkipped = (result.transactionTaxesSkipped ?? 0) + 1;
+            continue;
+          }
+
+          let customName: string | null = null;
+          let customNameKey: string | null = null;
+          if (tax.taxType === 'other') {
+            customName = normalizeTaxCustomName(tax.customName ?? '');
+            customNameKey = buildTaxCustomNameKey(customName);
+            if (
+              !customName ||
+              customName.length > MAX_TAX_CUSTOM_NAME_LENGTH ||
+              !customNameKey ||
+              customNameKey.length > MAX_TAX_CUSTOM_NAME_KEY_LENGTH ||
+              RESERVED_TAX_TYPE_KEYS.has(customNameKey)
+            ) {
+              result.transactionTaxesSkipped = (result.transactionTaxesSkipped ?? 0) + 1;
+              continue;
+            }
+          } else if (tax.taxType !== 'cgst' && tax.taxType !== 'sgst' && tax.taxType !== 'igst') {
+            result.transactionTaxesSkipped = (result.transactionTaxesSkipped ?? 0) + 1;
+            continue;
+          }
+
+          // In merge mode, never resurrect a previously deleted tax row or duplicate an existing row
+          const existingById = await db.getFirstAsync<
+            Pick<TransactionTaxRow, 'id' | 'deleted_at'>
+          >('SELECT id, deleted_at FROM transaction_taxes WHERE id = ? LIMIT 1', tax.id);
+          if (existingById) {
+            result.transactionTaxesSkipped = (result.transactionTaxesSkipped ?? 0) + 1;
+            continue;
+          }
+
+          const slotDuplicate =
+            tax.taxType === 'other'
+              ? await db.getFirstAsync<{ id: string }>(
+                  `SELECT id FROM transaction_taxes
+                   WHERE transaction_id = ? AND tax_type = 'other' AND custom_name_key = ? AND deleted_at IS NULL
+                   LIMIT 1`,
+                  tax.transactionId,
+                  customNameKey,
+                )
+              : await db.getFirstAsync<{ id: string }>(
+                  `SELECT id FROM transaction_taxes
+                   WHERE transaction_id = ? AND tax_type = ? AND deleted_at IS NULL
+                   LIMIT 1`,
+                  tax.transactionId,
+                  tax.taxType,
+                );
+          if (slotDuplicate) {
+            result.transactionTaxesSkipped = (result.transactionTaxesSkipped ?? 0) + 1;
+            continue;
+          }
+
+          const activeSumRow = await db.getFirstAsync<{ total: number }>(
+            'SELECT COALESCE(SUM(amount_minor), 0) AS total FROM transaction_taxes WHERE transaction_id = ? AND deleted_at IS NULL',
+            tax.transactionId,
+          );
+          if ((activeSumRow?.total ?? 0) + tax.amountMinor > txRow.amount_minor) {
+            result.transactionTaxesSkipped = (result.transactionTaxesSkipped ?? 0) + 1;
+            continue;
+          }
+
+          const sortOrder =
+            Number.isInteger(tax.sortOrder) && tax.sortOrder >= 0 ? tax.sortOrder : 0;
+
+          await db.runAsync(
+            `INSERT INTO transaction_taxes (
+              id, transaction_id, tax_type, custom_name, custom_name_key,
+              amount_minor, sort_order, deleted_at, created_at, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, NULL, ?, ?)`,
+            tax.id,
+            tax.transactionId,
+            tax.taxType,
+            customName,
+            customNameKey,
+            tax.amountMinor,
+            sortOrder,
+            tax.createdAt,
+            tax.updatedAt,
+          );
+          result.transactionTaxesInserted = (result.transactionTaxesInserted ?? 0) + 1;
+        }
+      }
+
       // 5b. Transfers & Credit-Card Repayments
       for (const tr of payload.transfers ?? []) {
         const mappedFromId = accountIdMap.get(tr.fromAccountId) ?? tr.fromAccountId;
@@ -1228,9 +1366,20 @@ export class SQLiteBackupRepository implements IBackupRepository {
     const db = await this.getDb();
     const hasPotOpsTable = await hasTable(db, 'savings_pot_operations');
     const hasPotsTable = await hasTable(db, 'savings_pots');
+    const hasTaxTable = await hasTable(db, 'transaction_taxes');
+    const hasConflictsTable = await hasTable(db, 'sync_conflicts');
     await runInSerializedTransaction(db, async () => {
       await db.runAsync('DELETE FROM media_sync_map');
       await db.runAsync('DELETE FROM sync_outbox');
+      if (hasConflictsTable) {
+        await db.runAsync('DELETE FROM sync_conflicts');
+      }
+      if (await hasTable(db, 'transaction_tax_remote_active')) {
+        await db.runAsync('DELETE FROM transaction_tax_remote_active');
+      }
+      if (hasTaxTable) {
+        await db.runAsync('DELETE FROM transaction_taxes');
+      }
       if (hasPotOpsTable) {
         await db.runAsync('DELETE FROM savings_pot_operations');
       }

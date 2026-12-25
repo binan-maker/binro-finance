@@ -22,10 +22,11 @@ import { repositories } from '@/database/repositories';
 import { useTheme } from '@/hooks/use-theme';
 import { getExpenseSpendOperationForTransaction } from '@/services/calculations/financialCalculations';
 import { useAppStore } from '@/store/app-store';
-import type { Transaction } from '@/types/models';
+import type { SyncConflictRecord, SyncConflictResolution, Transaction } from '@/types/models';
 import { formatDateForDisplay, formatDateTimeForDisplay } from '@/utils/date';
 import { resolveTransactionAccountDisplay } from '@/utils/accountSelection';
 import { formatMoney } from '@/utils/money';
+import { computeTaxBreakdown, getTaxComponentLabel } from '@/utils/tax';
 
 export default function TransactionDetailsScreen() {
   const theme = useTheme();
@@ -42,8 +43,10 @@ export default function TransactionDetailsScreen() {
   const transactions = useAppStore((s) => s.transactions);
   const savingsPots = useAppStore((s) => s.savingsPots);
   const savingsPotOperations = useAppStore((s) => s.savingsPotOperations);
+  const openSyncConflicts = useAppStore((s) => s.openSyncConflicts);
   const updateTransaction = useAppStore((s) => s.updateTransaction);
   const deleteTransaction = useAppStore((s) => s.deleteTransaction);
+  const resolveSyncConflict = useAppStore((s) => s.resolveSyncConflict);
   const createTag = useAppStore((s) => s.createTag);
   const clearTransactionDraft = useAppStore((s) => s.clearTransactionDraft);
 
@@ -53,6 +56,7 @@ export default function TransactionDetailsScreen() {
   const [isEditing, setIsEditing] = useState(false);
   const [deleteDialogVisible, setDeleteDialogVisible] = useState(false);
   const [deleting, setDeleting] = useState(false);
+  const [resolvingConflictId, setResolvingConflictId] = useState<string | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
 
   const loadedTx = txFromStore ?? fetchedTx;
@@ -126,8 +130,37 @@ export default function TransactionDetailsScreen() {
     ? (savingsPots.find((p) => p.id === linkedPotId) ?? null)
     : null;
   const attachedTags = tags.filter((t) => (loadedTx.tagIds ?? []).includes(t.id));
+  const taxComponents = loadedTx.taxComponents ?? [];
+  const taxBreakdown =
+    taxComponents.length > 0
+      ? computeTaxBreakdown(loadedTx.amountMinor, taxComponents)
+      : null;
+  const txConflicts = openSyncConflicts.filter(
+    (c) => c.transactionId === loadedTx.id && c.status === 'open',
+  );
+  const activeConflict: SyncConflictRecord | null = txConflicts[0] ?? null;
   const isIncome = loadedTx.type === 'income';
   const signedAmount = isIncome ? loadedTx.amountMinor : -loadedTx.amountMinor;
+
+  const handleResolveConflict = async (
+    conflictId: string,
+    resolution: SyncConflictResolution,
+  ) => {
+    if (resolvingConflictId) return;
+    setResolvingConflictId(conflictId);
+    setActionError(null);
+    try {
+      await resolveSyncConflict({ conflictId, resolution });
+    } catch (err) {
+      setActionError(
+        err instanceof Error
+          ? err.message
+          : 'Unable to resolve sync conflict. Your saved snapshot was kept.',
+      );
+    } finally {
+      setResolvingConflictId(null);
+    }
+  };
 
   const handleUpdate = async (values: TransactionFormValues) => {
     // Protect historical currency on existing transaction edits
@@ -198,6 +231,7 @@ export default function TransactionDetailsScreen() {
             paymentMethodId: loadedTx.paymentMethodId,
             paymentMethod: loadedTx.paymentMethod,
             tagIds: loadedTx.tagIds,
+            taxComponents: loadedTx.taxComponents,
             transactionDate: loadedTx.transactionDate,
             note: loadedTx.note,
           }}
@@ -276,6 +310,44 @@ export default function TransactionDetailsScreen() {
         </Text>
       </AppCard>
 
+      {activeConflict ? (
+        <AppCard>
+          <View style={styles.conflictWrap}>
+            <Text style={[styles.conflictTitle, { color: theme.danger }]}>
+              Sync conflict needs review
+            </Text>
+            <Text style={[styles.conflictBody, { color: theme.textSecondary }]}>
+              {activeConflict.message}
+            </Text>
+            <View style={styles.conflictActions}>
+              {activeConflict.remotePayload ? (
+                <AppButton
+                  label="Keep synced version"
+                  variant="outline"
+                  loading={resolvingConflictId === activeConflict.id}
+                  disabled={Boolean(resolvingConflictId)}
+                  onPress={() => void handleResolveConflict(activeConflict.id, 'kept_remote')}
+                />
+              ) : null}
+              <AppButton
+                label="Review & adjust"
+                variant="outline"
+                disabled={Boolean(resolvingConflictId)}
+                onPress={() => setIsEditing(true)}
+              />
+              <AppButton
+                label="Use my tax breakdown"
+                loading={resolvingConflictId === activeConflict.id}
+                disabled={Boolean(resolvingConflictId)}
+                onPress={() =>
+                  void handleResolveConflict(activeConflict.id, 'replaced_remote')
+                }
+              />
+            </View>
+          </View>
+        </AppCard>
+      ) : null}
+
       <AppCard>
         <DetailRow
           label="Category"
@@ -321,6 +393,49 @@ export default function TransactionDetailsScreen() {
         ) : null}
         <View style={[styles.divider, { backgroundColor: theme.border }]} />
         <DetailRow label="Payment Method" value={loadedTx.paymentMethod} />
+
+        {taxBreakdown ? (
+          <>
+            <View style={[styles.divider, { backgroundColor: theme.border }]} />
+            <View style={styles.taxDetailsSection}>
+              <Text style={[styles.detailLabel, { color: theme.textSecondary }]}>
+                Tax Breakdown (included in total)
+              </Text>
+              {taxComponents.map((component) => (
+                <View key={component.id} style={styles.taxBreakdownRow}>
+                  <Text style={[styles.taxComponentLabel, { color: theme.textSecondary }]}>
+                    {getTaxComponentLabel(component)}
+                  </Text>
+                  <Text style={[styles.taxComponentValue, { color: theme.text }]}>
+                    {formatMoney(component.amountMinor, loadedTx.currencyCode, {
+                      catalog: currencies,
+                    })}
+                  </Text>
+                </View>
+              ))}
+              <View style={styles.taxBreakdownRow}>
+                <Text style={[styles.taxComponentLabel, { color: theme.textSecondary }]}>
+                  Base Amount
+                </Text>
+                <Text style={[styles.taxComponentValue, { color: theme.text }]}>
+                  {formatMoney(taxBreakdown.baseAmountMinor, loadedTx.currencyCode, {
+                    catalog: currencies,
+                  })}
+                </Text>
+              </View>
+              <View style={styles.taxBreakdownRow}>
+                <Text style={[styles.taxTotalLabel, { color: theme.text }]}>
+                  Total Tax
+                </Text>
+                <Text style={[styles.taxTotalLabel, { color: theme.text }]}>
+                  {formatMoney(taxBreakdown.totalTaxMinor, loadedTx.currencyCode, {
+                    catalog: currencies,
+                  })}
+                </Text>
+              </View>
+            </View>
+          </>
+        ) : null}
 
         {attachedTags.length > 0 ? (
           <>
@@ -491,5 +606,42 @@ const styles = StyleSheet.create({
   },
   footerBtnWrap: {
     flex: 1,
+  },
+  conflictWrap: {
+    gap: Spacing.two,
+  },
+  conflictTitle: {
+    fontSize: 15,
+    fontWeight: '700',
+  },
+  conflictBody: {
+    fontSize: 13,
+    lineHeight: 19,
+  },
+  conflictActions: {
+    gap: Spacing.two,
+    paddingTop: Spacing.one,
+  },
+  taxDetailsSection: {
+    gap: 6,
+    paddingVertical: Spacing.one,
+  },
+  taxBreakdownRow: {
+    flexDirection: 'row',
+    justifyContent: 'space-between',
+    alignItems: 'center',
+    gap: Spacing.two,
+  },
+  taxComponentLabel: {
+    fontSize: 13,
+    fontWeight: '500',
+  },
+  taxComponentValue: {
+    fontSize: 13,
+    fontWeight: '600',
+  },
+  taxTotalLabel: {
+    fontSize: 13,
+    fontWeight: '700',
   },
 });

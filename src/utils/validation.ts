@@ -8,6 +8,13 @@ import type { GenderOption, TransactionType, TransferKind } from '@/types/models
 
 import { isValidISODate } from './date';
 import { parseMajorToMinor } from './money';
+import {
+  MAX_TAX_CUSTOM_NAME_KEY_LENGTH,
+  MAX_TAX_CUSTOM_NAME_LENGTH,
+  RESERVED_TAX_TYPE_KEYS,
+  buildTaxCustomNameKey,
+  normalizeTaxCustomName,
+} from './tax';
 
 export interface ValidationResult<T = void> {
   valid: boolean;
@@ -364,7 +371,8 @@ export function validateBackupPayload(raw: unknown): ValidationResult<BackupPayl
       candidate.schemaVersion !== 6 &&
       candidate.schemaVersion !== 7 &&
       candidate.schemaVersion !== 8 &&
-      candidate.schemaVersion !== 9)
+      candidate.schemaVersion !== 9 &&
+      candidate.schemaVersion !== 10)
   ) {
     return { valid: false, error: 'Unsupported or missing backup schema version.' };
   }
@@ -914,6 +922,132 @@ export function validateBackupPayload(raw: unknown): ValidationResult<BackupPayl
       ) {
         return { valid: false, error: 'Backup contains an invalid media asset.' };
       }
+    }
+  }
+
+  if (candidate.transactionTaxes !== undefined) {
+    if (!Array.isArray(candidate.transactionTaxes)) {
+      return { valid: false, error: 'Backup transaction taxes must be a list.' };
+    }
+    const txById = new Map<string, { type: string; amountMinor: number }>();
+    for (const tx of candidate.transactions) {
+      const rec = tx as Record<string, unknown>;
+      if (isNonEmptyString(rec.id) && typeof rec.type === 'string' && typeof rec.amountMinor === 'number') {
+        txById.set(rec.id, { type: rec.type, amountMinor: rec.amountMinor });
+      }
+    }
+
+    const seenStandardByTx = new Map<string, Set<string>>();
+    const seenCustomKeyByTx = new Map<string, Set<string>>();
+    const taxSumByTx = new Map<string, number>();
+
+    for (const tax of candidate.transactionTaxes) {
+      const rec = tax as Record<string, unknown>;
+      const validTaxType =
+        rec?.taxType === 'cgst' ||
+        rec?.taxType === 'sgst' ||
+        rec?.taxType === 'igst' ||
+        rec?.taxType === 'other';
+      if (
+        !tax ||
+        typeof tax !== 'object' ||
+        !isNonEmptyString(rec.id) ||
+        !isNonEmptyString(rec.transactionId) ||
+        !validTaxType ||
+        typeof rec.amountMinor !== 'number' ||
+        !Number.isSafeInteger(rec.amountMinor) ||
+        rec.amountMinor < 0 ||
+        (rec.sortOrder !== undefined &&
+          (typeof rec.sortOrder !== 'number' ||
+            !Number.isInteger(rec.sortOrder) ||
+            rec.sortOrder < 0)) ||
+        !isNonEmptyString(rec.createdAt) ||
+        !isNonEmptyString(rec.updatedAt)
+      ) {
+        return { valid: false, error: 'Backup contains an invalid transaction tax record.' };
+      }
+
+      const parentTx = txById.get(rec.transactionId as string);
+      if (!parentTx || (parentTx.type !== 'income' && parentTx.type !== 'expense')) {
+        return {
+          valid: false,
+          error: 'Backup tax component references a missing or unsupported transaction.',
+        };
+      }
+
+      const txId = rec.transactionId as string;
+      if (rec.taxType === 'other') {
+        if (typeof rec.customName !== 'string') {
+          return {
+            valid: false,
+            error: 'Backup custom tax component is missing a valid name.',
+          };
+        }
+        const normalizedName = normalizeTaxCustomName(rec.customName);
+        if (!normalizedName || normalizedName.length > MAX_TAX_CUSTOM_NAME_LENGTH) {
+          return {
+            valid: false,
+            error: 'Backup custom tax name is empty or exceeds 40 characters.',
+          };
+        }
+        const recomputedKey = buildTaxCustomNameKey(normalizedName);
+        if (
+          recomputedKey.length > MAX_TAX_CUSTOM_NAME_KEY_LENGTH ||
+          RESERVED_TAX_TYPE_KEYS.has(recomputedKey)
+        ) {
+          return {
+            valid: false,
+            error: 'Backup custom tax name uses a reserved or invalid tax key.',
+          };
+        }
+        if (
+          rec.customNameKey !== undefined &&
+          rec.customNameKey !== null &&
+          rec.customNameKey !== recomputedKey
+        ) {
+          return {
+            valid: false,
+            error: 'Backup custom tax comparison key does not match its canonical name.',
+          };
+        }
+        const usedCustom = seenCustomKeyByTx.get(txId) ?? new Set<string>();
+        if (usedCustom.has(recomputedKey)) {
+          return {
+            valid: false,
+            error: `Backup contains duplicate custom tax name "${normalizedName}".`,
+          };
+        }
+        usedCustom.add(recomputedKey);
+        seenCustomKeyByTx.set(txId, usedCustom);
+      } else {
+        if (
+          (rec.customName !== undefined && rec.customName !== null) ||
+          (rec.customNameKey !== undefined && rec.customNameKey !== null)
+        ) {
+          return {
+            valid: false,
+            error: 'Backup standard tax component must not include a custom name.',
+          };
+        }
+        const usedStd = seenStandardByTx.get(txId) ?? new Set<string>();
+        if (usedStd.has(rec.taxType as string)) {
+          return {
+            valid: false,
+            error: `Backup contains duplicate ${(rec.taxType as string).toUpperCase()} tax entries for a transaction.`,
+          };
+        }
+        usedStd.add(rec.taxType as string);
+        seenStandardByTx.set(txId, usedStd);
+      }
+
+      const nextSum = (taxSumByTx.get(txId) ?? 0) + (rec.amountMinor as number);
+      if (!Number.isSafeInteger(nextSum) || nextSum > parentTx.amountMinor) {
+        return {
+          valid: false,
+          error: 'Backup combined tax amount exceeds its transaction total.',
+        };
+      }
+      taxSumByTx.set(txId, nextSum);
     }
   }
 

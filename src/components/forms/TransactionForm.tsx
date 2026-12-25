@@ -31,6 +31,9 @@ import type {
   DateFormatPreference,
   PaymentMethodRecord,
   Tag,
+  TaxType,
+  TransactionTaxComponent,
+  TransactionTaxInput,
   TransactionType,
 } from '@/types/models';
 import {
@@ -48,11 +51,20 @@ import {
   resolveInitialTransactionDefaults,
   type SmartDefaultsState,
 } from '@/utils/smartDefaults';
+import {
+  MAX_TAX_CUSTOM_NAME_LENGTH,
+  TAX_TYPE_OPTIONS,
+  computeTaxBreakdown,
+  parseAndValidateTaxDraftRows,
+  type TaxFormDraftRow,
+} from '@/utils/tax';
 import { validateTransactionInput } from '@/utils/validation';
 
 import { AccountPickerModal } from './AccountPickerModal';
 import { CategoryPickerModal } from './CategoryPickerModal';
+import { CurrencyPickerModal } from './CurrencyPickerModal';
 import { DatePickerField } from './DatePickerField';
+import { PaymentMethodPickerModal } from './PaymentMethodPickerModal';
 import { PotPickerModal } from './PotPickerModal';
 import { TagSelectionModal } from './TagSelectionModal';
 
@@ -68,6 +80,7 @@ export interface TransactionFormValues {
   paymentMethodId: string | null;
   paymentMethod: string;
   tagIds: string[];
+  taxComponents?: TransactionTaxInput[];
   transactionDate: string;
   note: string | null;
 }
@@ -95,6 +108,7 @@ interface TransactionFormProps {
     paymentMethodId?: string | null;
     paymentMethod?: string;
     tagIds?: string[];
+    taxComponents?: TransactionTaxComponent[];
     transactionDate?: string;
     note?: string | null;
   };
@@ -130,6 +144,7 @@ export function TransactionForm({
   const setTransactionDraft = useAppStore((s) => s.setTransactionDraft);
   const patchTransactionDraft = useAppStore((s) => s.patchTransactionDraft);
   const setAccountDraftCurrency = useAppStore((s) => s.setAccountDraftCurrency);
+  const createPaymentMethod = useAppStore((s) => s.createPaymentMethod);
   const savingsPots = useAppStore((s) => s.savingsPots);
   const savingsPotOperations = useAppStore((s) => s.savingsPotOperations);
   const storeSmartDefaults = useAppStore((s) => s.smartDefaults);
@@ -258,6 +273,35 @@ export function TransactionForm({
   );
   const [note, setNote] = useState(activeDraft?.note ?? initialValues?.note ?? '');
 
+  const taxRowKeySeqRef = useRef(0);
+  const nextTaxRowKey = () => {
+    taxRowKeySeqRef.current += 1;
+    return `tax-row-${taxRowKeySeqRef.current}`;
+  };
+
+  const [taxRows, setTaxRows] = useState<TaxFormDraftRow[]>(() => {
+    if (activeDraft?.taxComponents) {
+      return activeDraft.taxComponents;
+    }
+    return (initialValues?.taxComponents ?? []).map((component, idx) => ({
+      localKey: `tax-init-${component.id || idx}`,
+      id: component.id,
+      taxType: component.taxType,
+      customName: component.customName ?? '',
+      amountText: formatMinorToMajorInput(
+        component.amountMinor,
+        initialCurrencyCode,
+        currencies,
+      ),
+    }));
+  });
+  const [taxDetailsExpanded, setTaxDetailsExpanded] = useState<boolean>(() => {
+    if (activeDraft?.taxComponents && activeDraft.taxComponents.length > 0) {
+      return true;
+    }
+    return (initialValues?.taxComponents?.length ?? 0) > 0;
+  });
+
   const hasInitialOptionalDetails = Boolean(
     activeDraft
       ? activeDraft.tagIds.length > 0 ||
@@ -277,6 +321,8 @@ export function TransactionForm({
   const [accountModalVisible, setAccountModalVisible] = useState(false);
   const [potModalVisible, setPotModalVisible] = useState(false);
   const [categoryModalVisible, setCategoryModalVisible] = useState(false);
+  const [currencyModalVisible, setCurrencyModalVisible] = useState(false);
+  const [paymentMethodModalVisible, setPaymentMethodModalVisible] = useState(false);
   const [tagModalVisible, setTagModalVisible] = useState(false);
 
   // Reflect draft mutations from dedicated full-screen pickers (/currency & /payment-methods/select)
@@ -520,6 +566,17 @@ export function TransactionForm({
     return type === 'expense' ? 'Tags, savings pot, note' : 'Tags, note';
   }, [selectedTags.length, type, selectedPotItem, requestedPotRecord, note]);
 
+  const parsedTaxSummary = useMemo(() => {
+    const validParsed: { amountMinor: number }[] = [];
+    for (const row of taxRows) {
+      const minor = parseMajorToMinor(row.amountText, effectiveCurrencyCode, currencies);
+      if (minor !== null && minor >= 0) {
+        validParsed.push({ amountMinor: minor });
+      }
+    }
+    return computeTaxBreakdown(parsedStepTwoMinor ?? 0, validParsed);
+  }, [taxRows, effectiveCurrencyCode, currencies, parsedStepTwoMinor]);
+
   const buildDraftSnapshot = (
     overrides?: Partial<TransactionDraft>,
   ): TransactionDraft => ({
@@ -537,9 +594,35 @@ export function TransactionForm({
     transactionDate,
     paymentMethodId: effectivePaymentMethodId,
     paymentMethod: effectivePaymentMethodName,
+    taxComponents: taxRows,
     note,
     ...overrides,
   });
+
+  const updateTaxRows = (nextRows: TaxFormDraftRow[]) => {
+    setTaxRows(nextRows);
+    syncDraftPatch({ taxComponents: nextRows });
+    if (stepError) setStepError(null);
+  };
+
+  const handleAddTaxRow = () => {
+    const usedTypes = new Set(taxRows.map((r) => r.taxType));
+    const defaultType: TaxType = !usedTypes.has('cgst')
+      ? 'cgst'
+      : !usedTypes.has('sgst')
+        ? 'sgst'
+        : !usedTypes.has('igst')
+          ? 'igst'
+          : 'other';
+    const nextRow: TaxFormDraftRow = {
+      localKey: nextTaxRowKey(),
+      taxType: defaultType,
+      customName: '',
+      amountText: '',
+    };
+    setTaxDetailsExpanded(true);
+    updateTaxRows([...taxRows, nextRow]);
+  };
 
   const syncDraftPatch = (patch: Partial<TransactionDraft>) => {
     if (activeDraft) {
@@ -550,16 +633,17 @@ export function TransactionForm({
   const openCurrencyPage = () => {
     if (isEditing) return;
     setStepError(null);
-    setCurrencyCode(effectiveCurrencyCode);
-    setTransactionDraft(buildDraftSnapshot());
-    router.push('/currency?mode=draft');
+    setCurrencyModalVisible(true);
   };
 
   const openPaymentMethodPage = () => {
-    setPaymentMethodId(effectivePaymentMethodId);
-    setPaymentMethodName(effectivePaymentMethodName);
+    setStepError(null);
+    setPaymentMethodModalVisible(true);
+  };
+
+  const openCategoriesPage = () => {
     setTransactionDraft(buildDraftSnapshot());
-    router.push('/payment-methods/select');
+    router.push(`/categories?type=${type}`);
   };
 
   const openAccountsPage = () => {
@@ -749,6 +833,30 @@ export function TransactionForm({
       }
     }
 
+    const taxValidation = parseAndValidateTaxDraftRows({
+      transactionType: type,
+      totalMinor: validation.value.amountMinor,
+      currencyCode: currency.code,
+      rows: taxRows,
+      catalog: currencies,
+    });
+    if (!taxValidation.valid) {
+      setTaxDetailsExpanded(true);
+      setStepError(taxValidation.error?.message ?? 'Please check the tax details.');
+      return;
+    }
+
+    const submittedTaxes: TransactionTaxInput[] | undefined =
+      isEditing || taxValidation.components.length > 0
+        ? taxValidation.components.map((c, idx) => ({
+            id: c.id,
+            taxType: c.taxType,
+            customName: c.taxType === 'other' ? c.customName : null,
+            amountMinor: c.amountMinor,
+            sortOrder: idx,
+          }))
+        : undefined;
+
     submittingRef.current = true;
     setSubmitting(true);
     try {
@@ -764,6 +872,7 @@ export function TransactionForm({
         paymentMethodId: effectivePaymentMethodId,
         paymentMethod: effectivePaymentMethodName,
         tagIds: selectedTagIds,
+        ...(submittedTaxes !== undefined ? { taxComponents: submittedTaxes } : {}),
         transactionDate,
         note: note.trim() || null,
       });
@@ -991,7 +1100,7 @@ export function TransactionForm({
                   {isEditing ? (
                     <Ionicons name="lock-closed" size={16} color={theme.textMuted} />
                   ) : (
-                    <Ionicons name="chevron-forward" size={18} color={theme.textMuted} />
+                    <Ionicons name="chevron-down" size={18} color={theme.textMuted} />
                   )}
                 </Pressable>
               </View>
@@ -1068,9 +1177,203 @@ export function TransactionForm({
                       {effectivePaymentMethodName}
                     </Text>
                   </View>
-                  <Ionicons name="chevron-forward" size={18} color={theme.textMuted} />
+                  <Ionicons name="chevron-down" size={18} color={theme.textMuted} />
                 </Pressable>
               </View>
+
+              {/* Optional multi-component tax details (collapsed by default) */}
+              <View style={[styles.taxSectionDivider, { backgroundColor: theme.border }]} />
+              <Pressable
+                onPress={() => {
+                  const nextExpanded = !taxDetailsExpanded;
+                  setTaxDetailsExpanded(nextExpanded);
+                  if (nextExpanded && taxRows.length === 0) {
+                    updateTaxRows([
+                      {
+                        localKey: nextTaxRowKey(),
+                        taxType: 'cgst',
+                        customName: '',
+                        amountText: '',
+                      },
+                    ]);
+                  }
+                }}
+                accessibilityRole="button"
+                accessibilityLabel="Add tax details"
+                accessibilityState={{ expanded: taxDetailsExpanded }}
+                style={styles.taxToggleRow}>
+                <View style={styles.moreDetailsTextWrap}>
+                  <Text style={[styles.taxToggleTitle, { color: theme.primary }]}>
+                    {taxDetailsExpanded && taxRows.length > 0
+                      ? 'Tax details'
+                      : '+ Add tax details'}
+                  </Text>
+                  <Text style={[styles.moreDetailsSubtitle, { color: theme.textMuted }]}>
+                    {taxRows.length > 0 && parsedTaxSummary.totalTaxMinor > 0
+                      ? `${taxRows.length} component${taxRows.length === 1 ? '' : 's'} · ${formatMoney(parsedTaxSummary.totalTaxMinor, currency.code, { catalog: currencies })} included`
+                      : 'Optional · Only if tax applies'}
+                  </Text>
+                </View>
+                <Ionicons
+                  name={taxDetailsExpanded ? 'chevron-up' : 'chevron-down'}
+                  size={18}
+                  color={theme.textMuted}
+                />
+              </Pressable>
+
+              {taxDetailsExpanded ? (
+                <View style={styles.taxEditorWrap}>
+                  {taxRows.map((row, idx) => (
+                    <View
+                      key={row.localKey}
+                      style={[
+                        styles.taxRowCard,
+                        { backgroundColor: theme.background, borderColor: theme.border },
+                      ]}>
+                      <View style={styles.taxTypeChipsRow}>
+                        {TAX_TYPE_OPTIONS.map((option) => {
+                          const selected = row.taxType === option.value;
+                          return (
+                            <Pressable
+                              key={option.value}
+                              onPress={() => {
+                                const next = taxRows.map((item, i) =>
+                                  i === idx
+                                    ? {
+                                        ...item,
+                                        taxType: option.value,
+                                        customName:
+                                          option.value === 'other' ? item.customName : '',
+                                      }
+                                    : item,
+                                );
+                                updateTaxRows(next);
+                              }}
+                              accessibilityRole="button"
+                              accessibilityState={{ selected }}
+                              style={[
+                                styles.taxTypeChip,
+                                {
+                                  backgroundColor: selected
+                                    ? theme.primarySoft
+                                    : theme.surface,
+                                  borderColor: selected ? theme.primary : theme.border,
+                                },
+                              ]}>
+                              <Text
+                                style={[
+                                  styles.taxTypeChipText,
+                                  { color: selected ? theme.primary : theme.textSecondary },
+                                ]}>
+                                {option.label}
+                              </Text>
+                            </Pressable>
+                          );
+                        })}
+                        <Pressable
+                          onPress={() => {
+                            const next = taxRows.filter((_, i) => i !== idx);
+                            updateTaxRows(next);
+                            if (next.length === 0) {
+                              setTaxDetailsExpanded(false);
+                            }
+                          }}
+                          accessibilityRole="button"
+                          accessibilityLabel={`Remove tax row ${idx + 1}`}
+                          hitSlop={6}
+                          style={styles.taxRemoveBtn}>
+                          <Ionicons name="trash-outline" size={16} color={theme.danger} />
+                        </Pressable>
+                      </View>
+
+                      {row.taxType === 'other' ? (
+                        <AppInput
+                          label="Custom tax name"
+                          value={row.customName}
+                          onChangeText={(text) => {
+                            const next = taxRows.map((item, i) =>
+                              i === idx ? { ...item, customName: text } : item,
+                            );
+                            updateTaxRows(next);
+                          }}
+                          placeholder="e.g. Service Tax, VAT, Cess"
+                          maxLength={MAX_TAX_CUSTOM_NAME_LENGTH}
+                        />
+                      ) : null}
+
+                      <AppInput
+                        label={`Amount (${currency.code})`}
+                        value={row.amountText}
+                        onChangeText={(text) => {
+                          const next = taxRows.map((item, i) =>
+                            i === idx ? { ...item, amountText: text } : item,
+                          );
+                          updateTaxRows(next);
+                        }}
+                        placeholder={currency.minorUnits === 0 ? '0' : '0.00'}
+                        keyboardType={
+                          currency.minorUnits === 0 ? 'number-pad' : 'decimal-pad'
+                        }
+                        maxLength={14}
+                      />
+                    </View>
+                  ))}
+
+                  <Pressable
+                    onPress={handleAddTaxRow}
+                    accessibilityRole="button"
+                    style={[
+                      styles.addTaxRowBtn,
+                      { borderColor: theme.border, backgroundColor: theme.surface },
+                    ]}>
+                    <Ionicons name="add" size={16} color={theme.primary} />
+                    <Text style={[styles.addTaxRowBtnText, { color: theme.primary }]}>
+                      Add tax component
+                    </Text>
+                  </Pressable>
+
+                  {parsedStepTwoMinor !== null && parsedStepTwoMinor > 0 ? (
+                    <View
+                      style={[
+                        styles.taxSummaryBox,
+                        {
+                          backgroundColor: parsedTaxSummary.exceedsTotal
+                            ? theme.dangerSoft
+                            : theme.surfaceElevated,
+                          borderColor: parsedTaxSummary.exceedsTotal
+                            ? theme.danger
+                            : theme.border,
+                        },
+                      ]}>
+                      <Text
+                        style={[
+                          styles.taxSummaryText,
+                          {
+                            color: parsedTaxSummary.exceedsTotal
+                              ? theme.danger
+                              : theme.textSecondary,
+                          },
+                        ]}>
+                        Base{' '}
+                        {formatMoney(parsedTaxSummary.baseAmountMinor, currency.code, {
+                          catalog: currencies,
+                        })}{' '}
+                        · Tax{' '}
+                        {formatMoney(parsedTaxSummary.totalTaxMinor, currency.code, {
+                          catalog: currencies,
+                        })}{' '}
+                        · Total{' '}
+                        {formatMoney(parsedStepTwoMinor, currency.code, {
+                          catalog: currencies,
+                        })}
+                      </Text>
+                      <Text style={[styles.taxSummaryNote, { color: theme.textMuted }]}>
+                        Tax is included in the total and is never added again.
+                      </Text>
+                    </View>
+                  ) : null}
+                </View>
+              ) : null}
             </AppCard>
 
             {/* Expandable optional details section */}
@@ -1397,7 +1700,47 @@ export function TransactionForm({
           setCategoryId(cat.id);
           syncDraftPatch({ categoryId: cat.id });
         }}
+        onAddCategory={openCategoriesPage}
         onClose={() => setCategoryModalVisible(false)}
+      />
+
+      <CurrencyPickerModal
+        visible={currencyModalVisible}
+        currencies={currencies}
+        selectedCode={effectiveCurrencyCode}
+        onSelect={(nextCurrency) => {
+          const sameCurrency =
+            effectiveCurrencyCode.trim().toUpperCase() ===
+            nextCurrency.code.trim().toUpperCase();
+          setCurrencyCode(nextCurrency.code);
+          if (!sameCurrency) {
+            setSavingsPotId(null);
+          }
+          syncDraftPatch({
+            currencyCode: nextCurrency.code,
+            savingsPotId: sameCurrency ? requestedSavingsPotId : null,
+          });
+          if (stepError) setStepError(null);
+        }}
+        onClose={() => setCurrencyModalVisible(false)}
+      />
+
+      <PaymentMethodPickerModal
+        visible={paymentMethodModalVisible}
+        paymentMethods={paymentMethods}
+        selectedId={effectivePaymentMethodId}
+        selectedName={effectivePaymentMethodName}
+        onSelect={(pm) => {
+          setPaymentMethodId(pm.id);
+          setPaymentMethodName(pm.name);
+          syncDraftPatch({
+            paymentMethodId: pm.id,
+            paymentMethod: pm.name,
+          });
+          if (stepError) setStepError(null);
+        }}
+        onCreateMethod={createPaymentMethod}
+        onClose={() => setPaymentMethodModalVisible(false)}
       />
 
       <TagSelectionModal
@@ -1644,6 +1987,79 @@ const styles = StyleSheet.create({
   moreDetailsDivider: {
     height: 1,
     width: '100%',
+  },
+  taxSectionDivider: {
+    height: 1,
+    width: '100%',
+    marginTop: Spacing.one,
+  },
+  taxToggleRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: Spacing.two,
+    minHeight: 36,
+  },
+  taxToggleTitle: {
+    fontSize: 13,
+    fontWeight: '600',
+  },
+  taxEditorWrap: {
+    gap: Spacing.two + 2,
+    paddingTop: Spacing.one,
+  },
+  taxRowCard: {
+    borderRadius: Radius.md,
+    borderWidth: 1,
+    padding: Spacing.two + 2,
+    gap: Spacing.two,
+  },
+  taxTypeChipsRow: {
+    flexDirection: 'row',
+    flexWrap: 'wrap',
+    alignItems: 'center',
+    gap: Spacing.one + 2,
+  },
+  taxTypeChip: {
+    paddingHorizontal: Spacing.two + 2,
+    paddingVertical: 5,
+    borderRadius: Radius.sm,
+    borderWidth: 1,
+  },
+  taxTypeChipText: {
+    fontSize: 12,
+    fontWeight: '600',
+  },
+  taxRemoveBtn: {
+    marginLeft: 'auto',
+    padding: 4,
+  },
+  addTaxRowBtn: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 4,
+    minHeight: 40,
+    borderRadius: Radius.md,
+    borderWidth: 1,
+  },
+  addTaxRowBtnText: {
+    fontSize: 13,
+    fontWeight: '600',
+  },
+  taxSummaryBox: {
+    borderRadius: Radius.md,
+    borderWidth: 1,
+    paddingHorizontal: Spacing.two + 2,
+    paddingVertical: Spacing.two,
+    gap: 2,
+  },
+  taxSummaryText: {
+    fontSize: 12,
+    fontWeight: '600',
+  },
+  taxSummaryNote: {
+    fontSize: 11,
   },
   footerErrorWrap: {
     paddingHorizontal: Spacing.three,

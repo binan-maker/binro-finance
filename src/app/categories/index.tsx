@@ -1,5 +1,5 @@
 import Ionicons from '@expo/vector-icons/Ionicons';
-import { useRouter } from 'expo-router';
+import { useLocalSearchParams, useRouter } from 'expo-router';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   Pressable,
@@ -40,13 +40,16 @@ import { validateCategoryName } from '@/utils/validation';
 export default function CategoriesScreen() {
   const theme = useTheme();
   const router = useRouter();
+  const params = useLocalSearchParams<{ type?: string }>();
+  const initialType: CategoryType =
+    params.type === 'income' || params.type === 'expense' ? params.type : 'expense';
 
   const currencies = useAppStore((s) => s.currencies);
   const categories = useAppStore((s) => s.categories);
   const transactions = useAppStore((s) => s.transactions);
   const createCategory = useAppStore((s) => s.createCategory);
 
-  const [selectedType, setSelectedType] = useState<CategoryType>('expense');
+  const [selectedType, setSelectedType] = useState<CategoryType>(initialType);
   const [searchVisible, setSearchVisible] = useState(false);
   const [searchQuery, setSearchQuery] = useState('');
   const [showArchived, setShowArchived] = useState(false);

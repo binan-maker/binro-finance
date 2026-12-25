@@ -97,7 +97,7 @@ describe('BinRo Stage 4 Virtual Savings Pots (V10)', () => {
 
   test('runs V10 migration cleanly, preserves V9 data non-destructively, rolls back failed V10 atomically, and enforces SQLite triggers', async () => {
     const version = await runMigrations(db);
-    expect(version).toBe(11);
+    expect(version).toBe(12);
 
     // Non-destructive V9 -> V10 upgrade
     const v9Db = createBunSqliteAdapter();
@@ -136,7 +136,7 @@ describe('BinRo Stage 4 Virtual Savings Pots (V10)', () => {
     });
 
     const upgraded = await runMigrations(v9Db);
-    expect(upgraded).toBe(11);
+    expect(upgraded).toBe(12);
     const v10Repos = createRepositories(async () => v9Db);
     expect((await v10Repos.accounts.getById(v9Cash.id))?.openingBalanceMinor).toBe(100000);
     expect((await v10Repos.transactions.getById(v9Tx.id))?.title).toBe('V9 Dinner');
@@ -859,7 +859,7 @@ describe('BinRo Stage 4 Virtual Savings Pots (V10)', () => {
 
     // Backup v8 export, tamper rejection, replace restore, merge deduplication, and v7 backward-compat
     const exported = await repos.backup.exportAll('4.0.0');
-    expect(exported.schemaVersion).toBe(9);
+    expect(exported.schemaVersion).toBe(10);
     expect(exported.savingsPots?.length).toBe(2);
     expect(exported.savingsPotOperations?.length).toBe(2);
     expect(validateBackupPayload(exported).valid).toBe(true);

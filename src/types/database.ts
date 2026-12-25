@@ -18,13 +18,22 @@ import type {
   SavingsPot,
   SavingsPotOperation,
   SavingsPotOperationType,
+  SyncConflictDirection,
+  SyncConflictReasonCode,
+  SyncConflictRecord,
+  SyncConflictResolution,
+  SyncConflictStatus,
   SyncEntityType,
   SyncOperationType,
   SyncStateSnapshot,
   SyncStatus,
   Tag,
+  TaxType,
   ThemePreference,
   Transaction,
+  TransactionTaxComponent,
+  TransactionTaxInput,
+  TransactionTaxSyncRecord,
   TransactionType,
   Transfer,
   TransferKind,
@@ -146,6 +155,38 @@ export interface TransactionTagRow {
   tag_id: string;
   deleted_at?: string | null;
   updated_at?: string | null;
+}
+
+export interface TransactionTaxRow {
+  id: string;
+  transaction_id: string;
+  tax_type: TaxType;
+  custom_name: string | null;
+  custom_name_key: string | null;
+  amount_minor: number;
+  sort_order: number;
+  deleted_at?: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface SyncConflictRow {
+  id: string;
+  entity_type: 'transaction_tax' | 'transaction';
+  entity_id: string;
+  transaction_id: string;
+  direction: SyncConflictDirection;
+  reason_code: SyncConflictReasonCode;
+  message: string;
+  local_payload_json: string;
+  remote_payload_json: string | null;
+  payload_hash: string;
+  status: SyncConflictStatus;
+  resolution: SyncConflictResolution | null;
+  attempt_count: number;
+  created_at: string;
+  updated_at: string;
+  resolved_at: string | null;
 }
 
 export interface PaymentMethodRow {
@@ -309,6 +350,7 @@ export interface CreateTransactionInput {
   paymentMethodId?: string | null;
   paymentMethod: string;
   tagIds?: string[];
+  taxComponents?: TransactionTaxInput[];
   transactionDate: string;
   note?: string | null;
 }
@@ -326,6 +368,7 @@ export interface UpdateTransactionInput {
   paymentMethodId?: string | null;
   paymentMethod?: string;
   tagIds?: string[];
+  taxComponents?: TransactionTaxInput[];
   transactionDate?: string;
   note?: string | null;
 }
@@ -552,6 +595,7 @@ export interface BackupPayload {
   paymentMethods?: PaymentMethodRecord[];
   budgets: Budget[];
   transactions: Transaction[];
+  transactionTaxes?: TransactionTaxComponent[];
   transfers?: Transfer[];
   savingsPotOperations?: SavingsPotOperation[];
   notifications?: AppNotification[];
@@ -577,6 +621,8 @@ export interface RestoreResult {
   budgetsSkipped: number;
   transactionsInserted: number;
   transactionsSkipped: number;
+  transactionTaxesInserted?: number;
+  transactionTaxesSkipped?: number;
 }
 
 export interface IAccountRepository {
@@ -702,4 +748,55 @@ export interface ISyncRepository {
     userId: string,
     transactionIds: readonly string[],
   ): Promise<(SavingsPotOperation & { deletedAt: string | null })[]>;
+  getPendingTombstonedTaxesForTransactions?(
+    userId: string,
+    transactionIds: readonly string[],
+  ): Promise<TransactionTaxSyncRecord[]>;
+  getAllTaxRecordsForTransactions?(
+    transactionIds: readonly string[],
+  ): Promise<TransactionTaxSyncRecord[]>;
+  getPendingTaxOutboxForTransactions?(
+    userId: string,
+    transactionIds: readonly string[],
+  ): Promise<{ outboxItems: SyncOutboxRow[]; taxes: TransactionTaxSyncRecord[] }>;
+  getRemoteActiveTaxIds?(transactionIds: readonly string[]): Promise<Map<string, string[]>>;
+  replaceRemoteActiveTaxIds?(transactionId: string, activeIds: readonly string[]): Promise<void>;
+  upsertRemoteActiveTaxId?(transactionId: string, taxId: string, isActive: boolean): Promise<void>;
+  deferOutboxItems?(ids: readonly string[], nextRetryAt: string): Promise<void>;
+  resetStaleProcessingOutbox?(): Promise<void>;
+  getOpenSyncConflicts?(): Promise<SyncConflictRecord[]>;
+  getOpenSyncConflictsForTransaction?(transactionId: string): Promise<SyncConflictRecord[]>;
+  recordSyncConflict?(input: {
+    entityType: 'transaction_tax' | 'transaction';
+    entityId: string;
+    transactionId: string;
+    direction: SyncConflictDirection;
+    reasonCode: SyncConflictReasonCode;
+    message: string;
+    localPayload: import('./models').TaxConflictSnapshot;
+    remotePayload: import('./models').TaxConflictSnapshot | null;
+    timestamp?: string;
+  }): Promise<SyncConflictRecord | null>;
+  applyPushTaxRejectionAtomic?(params: {
+    outboxIds: readonly string[];
+    conflict: {
+      entityType: 'transaction_tax' | 'transaction';
+      entityId: string;
+      transactionId: string;
+      direction: SyncConflictDirection;
+      reasonCode: SyncConflictReasonCode;
+      message: string;
+      localPayload: import('./models').TaxConflictSnapshot;
+      remotePayload: import('./models').TaxConflictSnapshot | null;
+      timestamp?: string;
+    };
+    authoritativeRemoteTransaction?: Omit<Transaction, 'tagIds'> & { deletedAt: string | null } | null;
+    authoritativeRemoteTaxes?: TransactionTaxSyncRecord[];
+  }): Promise<SyncConflictRecord | null>;
+  resolveSyncConflict?(params: {
+    conflictId: string;
+    resolution: SyncConflictResolution;
+    updatedAt?: string;
+  }): Promise<SyncConflictRecord>;
+  pruneResolvedSyncConflicts?(olderThanDays?: number): Promise<number>;
 }

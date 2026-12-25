@@ -81,6 +81,8 @@ import type {
   PaymentMethodRecord,
   SavingsPot,
   SavingsPotOperation,
+  SyncConflictRecord,
+  SyncConflictResolution,
   SyncStateSnapshot,
   Tag,
   Transaction,
@@ -88,6 +90,7 @@ import type {
   Transfer,
   UserEntitlement,
 } from '@/types/models';
+import type { TaxFormDraftRow } from '@/utils/tax';
 import type { TransactionFilterState } from '@/types/reports';
 import {
   buildAccountPreferenceKey,
@@ -129,6 +132,7 @@ export interface TransactionDraft {
   transactionDate: string;
   paymentMethodId: string | null;
   paymentMethod: string;
+  taxComponents?: TaxFormDraftRow[];
   note: string;
 }
 
@@ -222,6 +226,7 @@ interface AppStoreState {
   authBusy: boolean;
   syncState: SyncStateSnapshot;
   pendingOutboxCount: number;
+  openSyncConflicts: SyncConflictRecord[];
   entitlement: UserEntitlement;
   accountSwitchConflict: AccountSwitchConflict | null;
   homeSignInReminderDismissed: boolean;
@@ -310,6 +315,10 @@ interface AppStoreState {
   confirmAccountSwitchReplace: () => Promise<void>;
   cancelAccountSwitch: () => Promise<void>;
   syncNow: () => Promise<SyncRunResult>;
+  resolveSyncConflict: (params: {
+    conflictId: string;
+    resolution: SyncConflictResolution;
+  }) => Promise<SyncConflictRecord>;
   signOutCloud: () => Promise<void>;
   deleteAccountAndData: () => Promise<void>;
 }
@@ -330,6 +339,7 @@ async function loadSnapshot() {
     notifications,
     syncState,
     pendingOutboxCount,
+    openSyncConflicts,
     entitlement,
   ] = await Promise.all([
     repositories.settings.get(),
@@ -346,6 +356,7 @@ async function loadSnapshot() {
     repositories.notifications.getAll(),
     repositories.sync.getSyncState(),
     repositories.sync.getPendingOutboxCount(),
+    repositories.sync.getOpenSyncConflicts ? repositories.sync.getOpenSyncConflicts() : Promise.resolve([]),
     loadCachedEntitlement(),
   ]);
 
@@ -368,6 +379,7 @@ async function loadSnapshot() {
     notifications,
     syncState,
     pendingOutboxCount,
+    openSyncConflicts,
     entitlement,
   };
 }
@@ -406,6 +418,7 @@ export const useAppStore = create<AppStoreState>((set, get) => {
     authBusy: false,
     syncState: DEFAULT_SYNC_STATE,
     pendingOutboxCount: 0,
+    openSyncConflicts: [],
     entitlement: DEFAULT_FREE_ENTITLEMENT,
     accountSwitchConflict: null,
     homeSignInReminderDismissed: false,
@@ -497,12 +510,15 @@ export const useAppStore = create<AppStoreState>((set, get) => {
 
     refreshSyncMetadata: async () => {
       try {
-        const [syncState, pendingOutboxCount, entitlement] = await Promise.all([
+        const [syncState, pendingOutboxCount, openSyncConflicts, entitlement] = await Promise.all([
           repositories.sync.getSyncState(),
           repositories.sync.getPendingOutboxCount(),
+          repositories.sync.getOpenSyncConflicts
+            ? repositories.sync.getOpenSyncConflicts()
+            : Promise.resolve([]),
           loadCachedEntitlement(),
         ]);
-        set({ syncState, pendingOutboxCount, entitlement });
+        set({ syncState, pendingOutboxCount, openSyncConflicts, entitlement });
       } catch {
         // Non-fatal
       }
@@ -1460,6 +1476,26 @@ export const useAppStore = create<AppStoreState>((set, get) => {
       }
 
       return result;
+    },
+
+    resolveSyncConflict: async ({ conflictId, resolution }) => {
+      if (!repositories.sync.resolveSyncConflict) {
+        throw new Error('Conflict resolution is unavailable.');
+      }
+      const resolved = await repositories.sync.resolveSyncConflict({
+        conflictId,
+        resolution,
+      });
+      const [transactions, openSyncConflicts, pendingOutboxCount] = await Promise.all([
+        repositories.transactions.getAll(),
+        repositories.sync.getOpenSyncConflicts
+          ? repositories.sync.getOpenSyncConflicts()
+          : Promise.resolve([]),
+        repositories.sync.getPendingOutboxCount(),
+      ]);
+      set({ transactions, openSyncConflicts, pendingOutboxCount });
+      scheduleBackgroundSync();
+      return resolved;
     },
 
     signOutCloud: async () => {

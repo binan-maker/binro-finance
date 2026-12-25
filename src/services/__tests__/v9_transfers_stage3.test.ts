@@ -88,7 +88,7 @@ describe('BinRo Stage 3 Transfers & Credit-Card Repayments (V9)', () => {
 
   test('runs V9 migration cleanly and transfers funds Cash -> Bank -> Wallet -> Cash preserving net worth & excluding income/expense/reports/budgets', async () => {
     const version = await runMigrations(db);
-    expect(version).toBe(11);
+    expect(version).toBe(12);
 
     const cash = (await repos.accounts.getDefaultByCurrency('INR'))!;
     await repos.accounts.update(cash.id, { openingBalanceMinor: 100000 }); // 1,000.00
@@ -723,7 +723,7 @@ describe('BinRo Stage 3 Transfers & Credit-Card Repayments (V9)', () => {
     });
 
     const upgradedVersion = await runMigrations(v8Db);
-    expect(upgradedVersion).toBe(11);
+    expect(upgradedVersion).toBe(12);
     const v9Repos = createRepositories(async () => v8Db);
     expect((await v9Repos.accounts.getById(v8Bank.id))?.openingBalanceMinor).toBe(80000);
     expect((await v9Repos.transactions.getById(v8Tx.id))?.title).toBe('Pre-V9 Coffee');
@@ -785,7 +785,7 @@ describe('BinRo Stage 3 Transfers & Credit-Card Repayments (V9)', () => {
 
     // Backup V7 roundtrip
     const exported = await repos.backup.exportAll('3.0.0');
-    expect(exported.schemaVersion).toBe(9);
+    expect(exported.schemaVersion).toBe(10);
     expect(exported.transfers?.length).toBe(2);
     expect(validateBackupPayload(exported).valid).toBe(true);
 

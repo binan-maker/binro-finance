@@ -11,13 +11,28 @@ import type {
   TransactionFilters,
   TransactionRow,
   TransactionTagRow,
+  TransactionTaxRow,
   UpdateTransactionInput,
 } from '@/types/database';
-import type { Transaction, TransactionType } from '@/types/models';
+import type {
+  Transaction,
+  TransactionTaxComponent,
+  TransactionType,
+} from '@/types/models';
+import {
+  buildTaxCustomNameKey,
+  normalizeTaxCustomName,
+  validateTaxComponents,
+  type NormalizedTaxComponentInput,
+} from '@/utils/tax';
 import { generateUUID } from '@/utils/uuid';
 
-import { mapSavingsPotOperationRow, mapTransactionRow } from './mappers';
-import { hasColumn } from './schemaHelpers';
+import {
+  mapSavingsPotOperationRow,
+  mapTransactionRow,
+  mapTransactionTaxRow,
+} from './mappers';
+import { hasColumn, hasTable } from './schemaHelpers';
 import { enqueueOutboxChangeIfLinked } from './syncRepository';
 import { runInSerializedTransaction } from './writeLock';
 
@@ -144,6 +159,10 @@ export class SQLiteTransactionRepository implements ITransactionRepository {
     return hasColumn(db, 'savings_pot_operations', 'transaction_id');
   }
 
+  private async hasTaxSchema(db: SqlDatabaseAdapter): Promise<boolean> {
+    return hasTable(db, 'transaction_taxes');
+  }
+
   private async attachTags(
     db: SqlDatabaseAdapter,
     rows: TransactionRow[],
@@ -153,9 +172,12 @@ export class SQLiteTransactionRepository implements ITransactionRepository {
 
     const placeholders = rows.map(() => '?').join(', ');
     const txIds = rows.map((r) => r.id);
-    const potSpendSupported = await this.hasPotSpendSchema(db);
+    const [potSpendSupported, taxSupported] = await Promise.all([
+      this.hasPotSpendSchema(db),
+      this.hasTaxSchema(db),
+    ]);
 
-    const [tagRows, potSpendRows] = await Promise.all([
+    const [tagRows, potSpendRows, taxRows] = await Promise.all([
       db.getAllAsync<TransactionTagRow>(
         `SELECT tt.transaction_id, tt.tag_id
          FROM transaction_tags tt
@@ -176,6 +198,15 @@ export class SQLiteTransactionRepository implements ITransactionRepository {
             ...txIds,
           )
         : Promise.resolve([]),
+      taxSupported
+        ? db.getAllAsync<TransactionTaxRow>(
+            `SELECT * FROM transaction_taxes
+             WHERE transaction_id IN (${placeholders})
+               AND deleted_at IS NULL
+             ORDER BY sort_order ASC, created_at ASC, id ASC`,
+            ...txIds,
+          )
+        : Promise.resolve([]),
     ]);
 
     const tagsByTx = new Map<string, string[]>();
@@ -190,14 +221,227 @@ export class SQLiteTransactionRepository implements ITransactionRepository {
       potByTx.set(row.transaction_id, row.source_pot_id);
     }
 
+    const taxesByTx = new Map<string, TransactionTaxComponent[]>();
+    for (const row of taxRows) {
+      const existing = taxesByTx.get(row.transaction_id) ?? [];
+      existing.push(mapTransactionTaxRow(row));
+      taxesByTx.set(row.transaction_id, existing);
+    }
+
     return rows.map((row) =>
       mapTransactionRow(
         row,
         fallbackCurrency,
         tagsByTx.get(row.id) ?? [],
         potByTx.get(row.id) ?? null,
+        taxesByTx.get(row.id) ?? [],
       ),
     );
+  }
+
+  /**
+   * Plans phased tax mutations so parent amount shrinks and unique slot swaps
+   * never trip SQLite triggers or partial unique indexes.
+   * Always recomputes custom_name & custom_name_key via shared helpers.
+   */
+  private async prepareTaxMutationPlan(
+    db: SqlDatabaseAdapter,
+    params: {
+      transactionId: string;
+      desired: readonly NormalizedTaxComponentInput[];
+    },
+  ): Promise<{
+    toDelete: TransactionTaxRow[];
+    toReduceBeforeParent: { existing: TransactionTaxRow; next: NormalizedTaxComponentInput; id: string }[];
+    toApplyAfterParent: {
+      existing: TransactionTaxRow | null;
+      next: NormalizedTaxComponentInput;
+      id: string;
+    }[];
+  }> {
+    const existingActive = await db.getAllAsync<TransactionTaxRow>(
+      'SELECT * FROM transaction_taxes WHERE transaction_id = ? AND deleted_at IS NULL',
+      params.transactionId,
+    );
+
+    const existingById = new Map(existingActive.map((r) => [r.id, r]));
+    const matchedExistingIds = new Set<string>();
+    const desiredMatched: { existing: TransactionTaxRow | null; next: NormalizedTaxComponentInput; id: string }[] = [];
+
+    for (const item of params.desired) {
+      // Always recompute canonical custom_name & custom_name_key before persistence
+      const normalizedCustomName =
+        item.taxType === 'other' && item.customName
+          ? normalizeTaxCustomName(item.customName)
+          : null;
+      const normalizedCustomKey =
+        item.taxType === 'other' && normalizedCustomName
+          ? buildTaxCustomNameKey(normalizedCustomName)
+          : null;
+
+      const canonicalNext: NormalizedTaxComponentInput = {
+        ...item,
+        customName: normalizedCustomName,
+        customNameKey: normalizedCustomKey,
+      };
+
+      let match: TransactionTaxRow | null = null;
+      if (canonicalNext.id && existingById.has(canonicalNext.id) && !matchedExistingIds.has(canonicalNext.id)) {
+        match = existingById.get(canonicalNext.id)!;
+      } else {
+        // Preserve unchanged row IDs when callers omit id for an existing tax slot
+        const slotMatch = existingActive.find((row) => {
+          if (matchedExistingIds.has(row.id)) return false;
+          if (canonicalNext.taxType !== 'other') {
+            return row.tax_type === canonicalNext.taxType;
+          }
+          return row.tax_type === 'other' && row.custom_name_key === normalizedCustomKey;
+        });
+        if (slotMatch) {
+          match = slotMatch;
+        }
+      }
+
+      if (match) {
+        matchedExistingIds.add(match.id);
+        desiredMatched.push({ existing: match, next: canonicalNext, id: match.id });
+      } else {
+        const nextId =
+          canonicalNext.id && !existingById.has(canonicalNext.id)
+            ? canonicalNext.id
+            : generateUUID();
+        desiredMatched.push({ existing: null, next: canonicalNext, id: nextId });
+      }
+    }
+
+    const toDelete: TransactionTaxRow[] = existingActive.filter(
+      (row) => !matchedExistingIds.has(row.id),
+    );
+    const toReduceBeforeParent: {
+      existing: TransactionTaxRow;
+      next: NormalizedTaxComponentInput;
+      id: string;
+    }[] = [];
+    const toApplyAfterParent: {
+      existing: TransactionTaxRow | null;
+      next: NormalizedTaxComponentInput;
+      id: string;
+    }[] = [];
+
+    for (const entry of desiredMatched) {
+      if (!entry.existing) {
+        toApplyAfterParent.push(entry);
+        continue;
+      }
+      const slotChanged =
+        entry.existing.tax_type !== entry.next.taxType ||
+        (entry.existing.custom_name_key ?? null) !== (entry.next.customNameKey ?? null);
+
+      if (slotChanged) {
+        // Release old unique index slot first, then recreate on a fresh row ID
+        // so partial unique indexes and immutable semantics never collide.
+        toDelete.push(entry.existing);
+        toApplyAfterParent.push({
+          existing: null,
+          next: entry.next,
+          id: generateUUID(),
+        });
+        continue;
+      }
+
+      const amountChanged = entry.existing.amount_minor !== entry.next.amountMinor;
+      const nameChanged = (entry.existing.custom_name ?? null) !== (entry.next.customName ?? null);
+      const sortChanged = (entry.existing.sort_order ?? 0) !== entry.next.sortOrder;
+
+      if (!amountChanged && !nameChanged && !sortChanged) {
+        continue;
+      }
+
+      if (entry.next.amountMinor < entry.existing.amount_minor) {
+        toReduceBeforeParent.push({
+          existing: entry.existing,
+          next: entry.next,
+          id: entry.id,
+        });
+      } else {
+        toApplyAfterParent.push(entry);
+      }
+    }
+
+    return { toDelete, toReduceBeforeParent, toApplyAfterParent };
+  }
+
+  private async upsertTaxRow(
+    db: SqlDatabaseAdapter,
+    params: {
+      id: string;
+      transactionId: string;
+      component: NormalizedTaxComponentInput;
+      exists: boolean;
+      now: string;
+    },
+  ): Promise<void> {
+    const customName =
+      params.component.taxType === 'other' && params.component.customName
+        ? normalizeTaxCustomName(params.component.customName)
+        : null;
+    const customNameKey =
+      params.component.taxType === 'other' && customName
+        ? buildTaxCustomNameKey(customName)
+        : null;
+
+    if (params.exists) {
+      await db.runAsync(
+        `UPDATE transaction_taxes
+         SET tax_type = ?,
+             custom_name = ?,
+             custom_name_key = ?,
+             amount_minor = ?,
+             sort_order = ?,
+             deleted_at = NULL,
+             updated_at = ?
+         WHERE id = ? AND transaction_id = ?`,
+        params.component.taxType,
+        customName,
+        customNameKey,
+        params.component.amountMinor,
+        params.component.sortOrder,
+        params.now,
+        params.id,
+        params.transactionId,
+      );
+    } else {
+      await db.runAsync(
+        `INSERT INTO transaction_taxes (
+          id, transaction_id, tax_type, custom_name, custom_name_key,
+          amount_minor, sort_order, deleted_at, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, NULL, ?, ?)
+        ON CONFLICT(id) DO UPDATE SET
+          tax_type = excluded.tax_type,
+          custom_name = excluded.custom_name,
+          custom_name_key = excluded.custom_name_key,
+          amount_minor = excluded.amount_minor,
+          sort_order = excluded.sort_order,
+          deleted_at = NULL,
+          updated_at = excluded.updated_at`,
+        params.id,
+        params.transactionId,
+        params.component.taxType,
+        customName,
+        customNameKey,
+        params.component.amountMinor,
+        params.component.sortOrder,
+        params.now,
+        params.now,
+      );
+    }
+
+    await enqueueOutboxChangeIfLinked(db, {
+      entityType: 'transaction_tax',
+      entityId: params.id,
+      operation: 'upsert',
+      localUpdatedAt: params.now,
+    });
   }
 
   private async replaceTransactionTags(
@@ -487,6 +731,19 @@ export class SQLiteTransactionRepository implements ITransactionRepository {
       throw new Error('Only expense transactions can be paid from a savings pot.');
     }
 
+    let normalizedTaxes: NormalizedTaxComponentInput[] = [];
+    if (input.taxComponents && input.taxComponents.length > 0) {
+      const taxCheck = validateTaxComponents({
+        transactionType: input.type,
+        totalMinor: input.amountMinor,
+        components: input.taxComponents,
+      });
+      if (!taxCheck.valid) {
+        throw new Error(taxCheck.error?.message ?? 'Invalid tax details.');
+      }
+      normalizedTaxes = taxCheck.components;
+    }
+
     const db = await this.getDb();
     const id = input.id ?? generateUUID();
     const now = new Date().toISOString();
@@ -576,6 +833,21 @@ export class SQLiteTransactionRepository implements ITransactionRepository {
           operation: 'upsert',
           localUpdatedAt: now,
         });
+      }
+      if (normalizedTaxes.length > 0) {
+        if (!(await this.hasTaxSchema(db))) {
+          throw new Error('Tax details require database schema V12.');
+        }
+        for (const comp of normalizedTaxes) {
+          const taxId = comp.id?.trim() ? comp.id.trim() : generateUUID();
+          await this.upsertTaxRow(db, {
+            id: taxId,
+            transactionId: id,
+            component: comp,
+            exists: false,
+            now,
+          });
+        }
       }
     });
 
@@ -723,6 +995,66 @@ export class SQLiteTransactionRepository implements ITransactionRepository {
         });
       }
 
+      const taxSupported = await this.hasTaxSchema(db);
+      let taxPlan: Awaited<ReturnType<typeof this.prepareTaxMutationPlan>> | null = null;
+      if (input.taxComponents !== undefined) {
+        if (input.taxComponents.length > 0 && !taxSupported) {
+          throw new Error('Tax details require database schema V12.');
+        }
+        const taxCheck = validateTaxComponents({
+          transactionType: nextType,
+          totalMinor: nextAmount,
+          components: input.taxComponents,
+        });
+        if (!taxCheck.valid) {
+          throw new Error(taxCheck.error?.message ?? 'Invalid tax details.');
+        }
+        if (taxSupported) {
+          taxPlan = await this.prepareTaxMutationPlan(db, {
+            transactionId: id,
+            desired: taxCheck.components,
+          });
+        }
+      } else if (taxSupported) {
+        const currentTaxSumRow = await db.getFirstAsync<{ total: number }>(
+          'SELECT COALESCE(SUM(amount_minor), 0) AS total FROM transaction_taxes WHERE transaction_id = ? AND deleted_at IS NULL',
+          id,
+        );
+        const currentTaxSum = currentTaxSumRow?.total ?? 0;
+        if (currentTaxSum > nextAmount) {
+          throw new Error('Cannot reduce transaction total below combined tax amount.');
+        }
+      }
+
+      // Phase 1 & 2 (before parent UPDATE):
+      // soft-delete removed tax rows and reduce lowered tax rows so shrinking
+      // `transactions.amount_minor` never trips trg_tx_guard_active_taxes.
+      if (taxPlan) {
+        for (const row of taxPlan.toDelete) {
+          await db.runAsync(
+            'UPDATE transaction_taxes SET deleted_at = ?, updated_at = ? WHERE id = ? AND deleted_at IS NULL',
+            now,
+            now,
+            row.id,
+          );
+          await enqueueOutboxChangeIfLinked(db, {
+            entityType: 'transaction_tax',
+            entityId: row.id,
+            operation: 'delete',
+            localUpdatedAt: now,
+          });
+        }
+        for (const entry of taxPlan.toReduceBeforeParent) {
+          await this.upsertTaxRow(db, {
+            id: entry.id,
+            transactionId: id,
+            component: entry.next,
+            exists: true,
+            now,
+          });
+        }
+      }
+
       await db.runAsync(
         `UPDATE transactions
          SET type = ?,
@@ -759,6 +1091,19 @@ export class SQLiteTransactionRepository implements ITransactionRepository {
         operation: 'upsert',
         localUpdatedAt: now,
       });
+
+      // Phase 3 (after parent UPDATE): insert new rows and apply increases / metadata edits.
+      if (taxPlan) {
+        for (const entry of taxPlan.toApplyAfterParent) {
+          await this.upsertTaxRow(db, {
+            id: entry.id,
+            transactionId: id,
+            component: entry.next,
+            exists: Boolean(entry.existing),
+            now,
+          });
+        }
+      }
 
       if (input.tagIds !== undefined) {
         await this.replaceTransactionTags(db, id, input.tagIds, now);
@@ -859,6 +1204,30 @@ export class SQLiteTransactionRepository implements ITransactionRepository {
             await enqueueOutboxChangeIfLinked(db, {
               entityType: 'savings_pot_operation',
               entityId: op.id,
+              operation: 'delete',
+              localUpdatedAt: now,
+            });
+          }
+        }
+      }
+
+      const taxSupported = await this.hasTaxSchema(db);
+      if (taxSupported) {
+        const activeTaxes = await db.getAllAsync<Pick<TransactionTaxRow, 'id'>>(
+          'SELECT id FROM transaction_taxes WHERE transaction_id = ? AND deleted_at IS NULL',
+          id,
+        );
+        if (activeTaxes.length > 0) {
+          await db.runAsync(
+            'UPDATE transaction_taxes SET deleted_at = ?, updated_at = ? WHERE transaction_id = ? AND deleted_at IS NULL',
+            now,
+            now,
+            id,
+          );
+          for (const taxRow of activeTaxes) {
+            await enqueueOutboxChangeIfLinked(db, {
+              entityType: 'transaction_tax',
+              entityId: taxRow.id,
               operation: 'delete',
               localUpdatedAt: now,
             });

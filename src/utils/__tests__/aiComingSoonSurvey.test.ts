@@ -196,11 +196,12 @@ describe('AI Money Assistant — Coming Soon & Pricing Interest Survey', () => {
     expect(src.includes('AI Money Assistant')).toBe(true);
     expect(src.includes('Coming Soon')).toBe(true);
     expect(src.includes('Your money. Your words.')).toBe(true);
+    expect(src.includes('sparkles-outline')).toBe(false);
     expect(
       src.includes(
         'Describe your spending naturally. BinRo will help turn your everyday money descriptions into organised transactions.',
       ),
-    ).toBe(true);
+    ).toBe(false);
     expect(src.includes('How much would you pay for this feature?')).toBe(true);
     expect(src.includes('Choose the price that feels right to you.')).toBe(true);
     expect(src.includes('What would you like this feature to do?')).toBe(true);

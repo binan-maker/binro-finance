@@ -42,6 +42,7 @@ export type SyncEntityType =
   | 'payment_method'
   | 'tag'
   | 'transaction'
+  | 'transaction_tax'
   | 'transaction_tag'
   | 'budget';
 
@@ -153,6 +154,82 @@ export interface PaymentMethodRecord {
   updatedAt: string;
 }
 
+export type TaxType = 'cgst' | 'sgst' | 'igst' | 'other';
+
+export interface TransactionTaxComponent {
+  id: string;
+  transactionId: string;
+  taxType: TaxType;
+  customName: string | null;
+  customNameKey: string | null;
+  amountMinor: number;
+  sortOrder: number;
+  createdAt: string; // ISO-8601 UTC timestamp
+  updatedAt: string; // ISO-8601 UTC timestamp
+}
+
+export interface TransactionTaxInput {
+  id?: string;
+  taxType: TaxType;
+  customName?: string | null;
+  amountMinor: number;
+  sortOrder?: number;
+}
+
+export interface TransactionTaxSyncRecord extends TransactionTaxComponent {
+  deletedAt: string | null;
+}
+
+export type SyncConflictDirection = 'push_rejected' | 'pull_blocked';
+
+export type SyncConflictReasonCode =
+  | 'tax_sum_exceeds_total'
+  | 'tax_duplicate_standard'
+  | 'tax_duplicate_custom_name'
+  | 'tax_parent_inactive_or_invalid_type'
+  | 'tax_custom_name_invalid';
+
+export type SyncConflictStatus = 'open' | 'resolved';
+
+export type SyncConflictResolution =
+  | 'kept_remote'
+  | 'adjusted_and_saved'
+  | 'replaced_remote'
+  | 'superseded';
+
+export interface TaxConflictSnapshot {
+  schemaVersion: 1;
+  offendingEntityId: string;
+  transaction: {
+    id: string;
+    type: TransactionType;
+    amountMinor: number;
+    currencyCode: string;
+    updatedAt: string;
+    deletedAt: string | null;
+  } | null;
+  taxComponents: TransactionTaxSyncRecord[];
+}
+
+export interface SyncConflictRecord {
+  id: string;
+  entityType: 'transaction_tax' | 'transaction';
+  entityId: string;
+  transactionId: string;
+  direction: SyncConflictDirection;
+  reasonCode: SyncConflictReasonCode;
+  message: string;
+  localPayload: TaxConflictSnapshot;
+  remotePayload: TaxConflictSnapshot | null;
+  payloadHash: string;
+  status: SyncConflictStatus;
+  resolution: SyncConflictResolution | null;
+  attemptCount: number;
+  createdAt: string;
+  updatedAt: string;
+  resolvedAt: string | null;
+}
+
 export interface Transaction {
   id: string;
   type: TransactionType;
@@ -166,6 +243,7 @@ export interface Transaction {
   paymentMethodId: string | null;
   paymentMethod: string; // historical payment method name snapshot
   tagIds: string[];
+  taxComponents?: TransactionTaxComponent[];
   transactionDate: string; // YYYY-MM-DD
   note: string | null;
   createdAt: string; // ISO-8601 UTC timestamp

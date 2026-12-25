@@ -5,7 +5,8 @@ import { getSupabaseClient } from '@/services/supabase/client';
 const MEDIA_BUCKET = 'binro-media';
 const USER_MEDIA_FOLDERS = ['profile', 'categories', 'payment_methods'] as const;
 
-const USER_OWNED_TABLES_DELETE_ORDER = [
+export const USER_OWNED_TABLES_DELETE_ORDER = [
+  'transaction_taxes',
   'savings_pot_operations',
   'savings_pots',
   'transaction_tags',
@@ -35,7 +36,8 @@ function isMissingOptionalAccountsTableError(table: string, message: string): bo
     table !== 'accounts' &&
     table !== 'transfers' &&
     table !== 'savings_pots' &&
-    table !== 'savings_pot_operations'
+    table !== 'savings_pot_operations' &&
+    table !== 'transaction_taxes'
   ) {
     return false;
   }

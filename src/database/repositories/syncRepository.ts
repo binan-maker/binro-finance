@@ -18,11 +18,13 @@ import type {
   PaymentMethodRow,
   SavingsPotOperationRow,
   SavingsPotRow,
+  SyncConflictRow,
   SyncOutboxRow,
   SyncStateRow,
   TagRow,
   TransactionRow,
   TransactionTagRow,
+  TransactionTaxRow,
   TransferRow,
 } from '@/types/database';
 import type {
@@ -33,14 +35,30 @@ import type {
   PaymentMethodRecord,
   SavingsPot,
   SavingsPotOperation,
+  SyncConflictDirection,
+  SyncConflictReasonCode,
+  SyncConflictRecord,
+  SyncConflictResolution,
   SyncEntityType,
   SyncOperationType,
   SyncStateSnapshot,
   Tag,
+  TaxConflictSnapshot,
   Transaction,
+  TransactionTaxSyncRecord,
   Transfer,
   UserEntitlement,
 } from '@/types/models';
+import {
+  MAX_TAX_CUSTOM_NAME_KEY_LENGTH,
+  MAX_TAX_CUSTOM_NAME_LENGTH,
+  RESERVED_TAX_TYPE_KEYS,
+  buildSyncConflictId,
+  buildTaxCustomNameKey,
+  computeConflictPayloadHash,
+  normalizeTaxCustomName,
+  sortTaxComponentsForSnapshot,
+} from '@/utils/tax';
 import { generateUUID } from '@/utils/uuid';
 
 import {
@@ -51,8 +69,10 @@ import {
   mapSavingsPotOperationRow,
   mapSavingsPotRow,
   mapSettingsRow,
+  mapSyncConflictRow,
   mapTagRow,
   mapTransactionRow,
+  mapTransactionTaxRow,
   mapTransferRow,
 } from './mappers';
 import { hasColumn, hasTable } from './schemaHelpers';
@@ -96,6 +116,7 @@ export interface RemoteSyncPullBundle {
   paymentMethods: (PaymentMethodRecord & { deletedAt: string | null })[];
   tags: (Tag & { deletedAt: string | null })[];
   transactions: (Omit<Transaction, 'tagIds'> & { deletedAt: string | null })[];
+  transactionTaxes?: TransactionTaxSyncRecord[];
   transfers?: (Transfer & { deletedAt: string | null })[];
   savingsPotOperations?: (SavingsPotOperation & { deletedAt: string | null })[];
   transactionTags: {
@@ -105,6 +126,163 @@ export interface RemoteSyncPullBundle {
     updatedAt: string;
   }[];
   budgets: (Budget & { deletedAt: string | null })[];
+}
+
+function normalizeIncomingTaxRecord(
+  raw: TransactionTaxSyncRecord,
+): TransactionTaxSyncRecord | null {
+  if (!raw.id || !raw.transactionId) return null;
+  if (
+    raw.taxType !== 'cgst' &&
+    raw.taxType !== 'sgst' &&
+    raw.taxType !== 'igst' &&
+    raw.taxType !== 'other'
+  ) {
+    return null;
+  }
+  if (!Number.isSafeInteger(raw.amountMinor) || raw.amountMinor < 0) return null;
+  const sortOrder =
+    Number.isInteger(raw.sortOrder) && raw.sortOrder >= 0 ? raw.sortOrder : 0;
+
+  // Always recompute canonical customName & customNameKey — never trust incoming keys.
+  let customName: string | null = null;
+  let customNameKey: string | null = null;
+  if (raw.taxType === 'other') {
+    const cleaned = normalizeTaxCustomName(raw.customName ?? '');
+    if (!cleaned || cleaned.length > MAX_TAX_CUSTOM_NAME_LENGTH) return null;
+    const key = buildTaxCustomNameKey(cleaned);
+    if (key.length > MAX_TAX_CUSTOM_NAME_KEY_LENGTH || RESERVED_TAX_TYPE_KEYS.has(key)) {
+      return null;
+    }
+    customName = cleaned;
+    customNameKey = key;
+  }
+
+  return {
+    id: raw.id,
+    transactionId: raw.transactionId,
+    taxType: raw.taxType,
+    customName,
+    customNameKey,
+    amountMinor: raw.amountMinor,
+    sortOrder,
+    deletedAt: raw.deletedAt ?? null,
+    createdAt: raw.createdAt,
+    updatedAt: raw.updatedAt,
+  };
+}
+
+function mapTaxRowToSyncRecord(row: TransactionTaxRow): TransactionTaxSyncRecord {
+  const mapped = mapTransactionTaxRow(row);
+  return {
+    ...mapped,
+    deletedAt: row.deleted_at ?? null,
+  };
+}
+
+async function buildLocalTaxConflictSnapshot(
+  db: SqlDatabaseAdapter,
+  transactionId: string,
+  offendingEntityId: string,
+): Promise<TaxConflictSnapshot> {
+  const txRow = await db.getFirstAsync<TransactionRow>(
+    'SELECT * FROM transactions WHERE id = ? LIMIT 1',
+    transactionId,
+  );
+  const taxRows = (await hasTable(db, 'transaction_taxes'))
+    ? await db.getAllAsync<TransactionTaxRow>(
+        'SELECT * FROM transaction_taxes WHERE transaction_id = ? AND deleted_at IS NULL ORDER BY sort_order ASC, created_at ASC, id ASC',
+        transactionId,
+      )
+    : [];
+
+  return {
+    schemaVersion: 1,
+    offendingEntityId,
+    transaction: txRow
+      ? {
+          id: txRow.id,
+          type: txRow.type,
+          amountMinor: txRow.amount_minor,
+          currencyCode: (txRow.currency_code ?? DEFAULT_CURRENCY_CODE).trim().toUpperCase(),
+          updatedAt: txRow.updated_at,
+          deletedAt: txRow.deleted_at ?? null,
+        }
+      : null,
+    taxComponents: sortTaxComponentsForSnapshot(taxRows.map(mapTaxRowToSyncRecord)),
+  };
+}
+
+interface UpsertConflictInput {
+  entityType: 'transaction_tax' | 'transaction';
+  entityId: string;
+  transactionId: string;
+  direction: SyncConflictDirection;
+  reasonCode: SyncConflictReasonCode;
+  message: string;
+  localPayload: TaxConflictSnapshot;
+  remotePayload: TaxConflictSnapshot | null;
+  timestamp?: string;
+}
+
+async function upsertSyncConflictRowInTx(
+  db: SqlDatabaseAdapter,
+  input: UpsertConflictInput,
+): Promise<SyncConflictRecord | null> {
+  if (!(await hasTable(db, 'sync_conflicts'))) {
+    return null;
+  }
+  const now = input.timestamp ?? new Date().toISOString();
+  const payloadHash = computeConflictPayloadHash(input.localPayload);
+  const conflictId = buildSyncConflictId({
+    direction: input.direction,
+    entityType: input.entityType,
+    entityId: input.entityId,
+    reasonCode: input.reasonCode,
+    payloadHash,
+  });
+  const localJson = JSON.stringify(input.localPayload);
+  const remoteJson = input.remotePayload ? JSON.stringify(input.remotePayload) : null;
+
+  // Partial unique index idx_sync_conflicts_open_unique deduplicates open conflicts
+  // per (entity_type, entity_id, direction). Preserve the original rejected local_payload_json
+  // and created_at until explicit user resolution.
+  await db.runAsync(
+    `INSERT INTO sync_conflicts (
+      id, entity_type, entity_id, transaction_id, direction, reason_code,
+      message, local_payload_json, remote_payload_json, payload_hash,
+      status, resolution, attempt_count, created_at, updated_at, resolved_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'open', NULL, 1, ?, ?, NULL)
+    ON CONFLICT(entity_type, entity_id, direction) WHERE status = 'open'
+    DO UPDATE SET
+      reason_code = excluded.reason_code,
+      message = excluded.message,
+      remote_payload_json = COALESCE(excluded.remote_payload_json, sync_conflicts.remote_payload_json),
+      attempt_count = sync_conflicts.attempt_count + 1,
+      updated_at = excluded.updated_at`,
+    conflictId,
+    input.entityType,
+    input.entityId,
+    input.transactionId,
+    input.direction,
+    input.reasonCode,
+    input.message.slice(0, 500),
+    localJson,
+    remoteJson,
+    payloadHash,
+    now,
+    now,
+  );
+
+  const row = await db.getFirstAsync<SyncConflictRow>(
+    `SELECT * FROM sync_conflicts
+     WHERE entity_type = ? AND entity_id = ? AND direction = ? AND status = 'open'
+     LIMIT 1`,
+    input.entityType,
+    input.entityId,
+    input.direction,
+  );
+  return row ? mapSyncConflictRow(row) : null;
 }
 
 export async function enqueueOutboxChangeIfLinked(
@@ -332,9 +510,10 @@ export class SQLiteSyncRepository implements ISyncRepository {
            WHEN 'tag' THEN 7
            WHEN 'budget' THEN 8
            WHEN 'transaction' THEN 9
-           WHEN 'transfer' THEN 10
-           WHEN 'savings_pot_operation' THEN 11
-           WHEN 'transaction_tag' THEN 12
+           WHEN 'transaction_tax' THEN 10
+           WHEN 'transfer' THEN 11
+           WHEN 'savings_pot_operation' THEN 12
+           WHEN 'transaction_tag' THEN 13
            ELSE 99
          END ASC,
          CASE
@@ -376,6 +555,28 @@ export class SQLiteSyncRepository implements ISyncRepository {
     );
   }
 
+  async deferOutboxItems(ids: readonly string[], nextRetryAt: string): Promise<void> {
+    if (ids.length === 0) return;
+    const db = await this.getDb();
+    const placeholders = ids.map(() => '?').join(', ');
+    await db.runAsync(
+      `UPDATE sync_outbox
+       SET status = 'pending',
+           next_retry_at = ?,
+           last_error = NULL
+       WHERE id IN (${placeholders})`,
+      nextRetryAt,
+      ...ids,
+    );
+  }
+
+  async resetStaleProcessingOutbox(): Promise<void> {
+    const db = await this.getDb();
+    await db.runAsync(
+      "UPDATE sync_outbox SET status = 'pending' WHERE status = 'processing'",
+    );
+  }
+
   async removeOutboxItems(ids: readonly string[]): Promise<void> {
     if (ids.length === 0) return;
     const db = await this.getDb();
@@ -396,6 +597,7 @@ export class SQLiteSyncRepository implements ISyncRepository {
     const now = new Date().toISOString();
     const hasPotsTable = await hasTable(db, 'savings_pots');
     const hasPotOpsTable = await hasTable(db, 'savings_pot_operations');
+    const hasTaxesTable = await hasTable(db, 'transaction_taxes');
     const settingsRow = await db.getFirstAsync<AppSettingsRow>(
       'SELECT * FROM app_settings WHERE id = 1 LIMIT 1',
     );
@@ -407,6 +609,9 @@ export class SQLiteSyncRepository implements ISyncRepository {
     const pms = await db.getAllAsync<PaymentMethodRow>('SELECT * FROM payment_methods');
     const tags = await db.getAllAsync<TagRow>('SELECT * FROM tags');
     const transactions = await db.getAllAsync<TransactionRow>('SELECT * FROM transactions');
+    const transactionTaxes = hasTaxesTable
+      ? await db.getAllAsync<TransactionTaxRow>('SELECT * FROM transaction_taxes')
+      : [];
     const transfers = await db.getAllAsync<TransferRow>('SELECT * FROM transfers');
     const savingsPotOperations = hasPotOpsTable
       ? await db.getAllAsync<SavingsPotOperationRow>('SELECT * FROM savings_pot_operations')
@@ -493,6 +698,14 @@ export class SQLiteSyncRepository implements ISyncRepository {
       for (const tx of transactions) {
         await enqueue('transaction', tx.id, tx.deleted_at ? 'delete' : 'upsert', tx.deleted_at ?? tx.updated_at);
       }
+      for (const tax of transactionTaxes) {
+        await enqueue(
+          'transaction_tax',
+          tax.id,
+          tax.deleted_at ? 'delete' : 'upsert',
+          tax.deleted_at ?? tax.updated_at,
+        );
+      }
       for (const tr of transfers) {
         await enqueue('transfer', tr.id, tr.deleted_at ? 'delete' : 'upsert', tr.deleted_at ?? tr.updated_at);
       }
@@ -523,6 +736,7 @@ export class SQLiteSyncRepository implements ISyncRepository {
     paymentMethodsById: Map<string, PaymentMethodRecord & { deletedAt: string | null }>;
     tagsById: Map<string, Tag & { deletedAt: string | null }>;
     transactionsById: Map<string, Omit<Transaction, 'tagIds'> & { deletedAt: string | null }>;
+    transactionTaxesById: Map<string, TransactionTaxSyncRecord>;
     transfersById: Map<string, Transfer & { deletedAt: string | null }>;
     savingsPotOperationsById: Map<string, SavingsPotOperation & { deletedAt: string | null }>;
     txTagsByKey: Map<string, { transactionId: string; tagId: string; deletedAt: string | null; updatedAt: string }>;
@@ -541,6 +755,7 @@ export class SQLiteSyncRepository implements ISyncRepository {
     const paymentMethodsById = new Map<string, PaymentMethodRecord & { deletedAt: string | null }>();
     const tagsById = new Map<string, Tag & { deletedAt: string | null }>();
     const transactionsById = new Map<string, Omit<Transaction, 'tagIds'> & { deletedAt: string | null }>();
+    const transactionTaxesById = new Map<string, TransactionTaxSyncRecord>();
     const transfersById = new Map<string, Transfer & { deletedAt: string | null }>();
     const savingsPotOperationsById = new Map<
       string,
@@ -595,6 +810,24 @@ export class SQLiteSyncRepository implements ISyncRepository {
       for (const r of rows) {
         const mapped = mapTransactionRow(r, fallbackCurrency, []);
         transactionsById.set(r.id, { ...mapped, deletedAt: r.deleted_at ?? null });
+      }
+    }
+
+    const taxIds = items.filter((i) => i.entity_type === 'transaction_tax').map((i) => i.entity_id);
+    if (taxIds.length > 0 && (await hasTable(db, 'transaction_taxes'))) {
+      const ph = taxIds.map(() => '?').join(', ');
+      const rows = await db.getAllAsync<TransactionTaxRow>(
+        `SELECT * FROM transaction_taxes WHERE id IN (${ph})`,
+        ...taxIds,
+      );
+      for (const r of rows) {
+        const mapped = mapTaxRowToSyncRecord(r);
+        // Recompute canonical custom name/key before outbound sync serialization
+        if (mapped.taxType === 'other' && mapped.customName) {
+          mapped.customName = normalizeTaxCustomName(mapped.customName);
+          mapped.customNameKey = buildTaxCustomNameKey(mapped.customName);
+        }
+        transactionTaxesById.set(r.id, mapped);
       }
     }
 
@@ -672,6 +905,7 @@ export class SQLiteSyncRepository implements ISyncRepository {
       paymentMethodsById,
       tagsById,
       transactionsById,
+      transactionTaxesById,
       transfersById,
       savingsPotOperationsById,
       txTagsByKey,
@@ -712,6 +946,653 @@ export class SQLiteSyncRepository implements ISyncRepository {
     }));
   }
 
+  async getPendingTombstonedTaxesForTransactions(
+    userId: string,
+    transactionIds: readonly string[],
+  ): Promise<TransactionTaxSyncRecord[]> {
+    if (transactionIds.length === 0) return [];
+    const db = await this.getDb();
+    if (!(await hasTable(db, 'transaction_taxes'))) {
+      return [];
+    }
+    const ph = transactionIds.map(() => '?').join(', ');
+    const rows = await db.getAllAsync<TransactionTaxRow>(
+      `SELECT tt.*
+       FROM transaction_taxes tt
+       INNER JOIN sync_outbox ob
+         ON ob.entity_type = 'transaction_tax'
+        AND ob.entity_id = tt.id
+       WHERE ob.workspace_user_id = ?
+         AND ob.status IN ('pending', 'failed')
+         AND tt.deleted_at IS NOT NULL
+         AND tt.transaction_id IN (${ph})`,
+      userId,
+      ...transactionIds,
+    );
+    return rows.map(mapTaxRowToSyncRecord);
+  }
+
+  async getAllTaxRecordsForTransactions(
+    transactionIds: readonly string[],
+  ): Promise<TransactionTaxSyncRecord[]> {
+    if (transactionIds.length === 0) return [];
+    const db = await this.getDb();
+    if (!(await hasTable(db, 'transaction_taxes'))) {
+      return [];
+    }
+    const ph = transactionIds.map(() => '?').join(', ');
+    const rows = await db.getAllAsync<TransactionTaxRow>(
+      `SELECT *
+       FROM transaction_taxes
+       WHERE transaction_id IN (${ph})
+       ORDER BY transaction_id ASC, sort_order ASC, id ASC`,
+      ...transactionIds,
+    );
+    return rows.map((r) => {
+      const mapped = mapTaxRowToSyncRecord(r);
+      if (mapped.taxType === 'other' && mapped.customName) {
+        mapped.customName = normalizeTaxCustomName(mapped.customName);
+        mapped.customNameKey = buildTaxCustomNameKey(mapped.customName);
+      }
+      return mapped;
+    });
+  }
+
+  async getPendingTaxOutboxForTransactions(
+    userId: string,
+    transactionIds: readonly string[],
+  ): Promise<{ outboxItems: SyncOutboxRow[]; taxes: TransactionTaxSyncRecord[] }> {
+    if (transactionIds.length === 0) return { outboxItems: [], taxes: [] };
+    const db = await this.getDb();
+    if (!(await hasTable(db, 'transaction_taxes'))) {
+      return { outboxItems: [], taxes: [] };
+    }
+    const ph = transactionIds.map(() => '?').join(', ');
+    const outboxItems = await db.getAllAsync<SyncOutboxRow>(
+      `SELECT ob.*
+       FROM sync_outbox ob
+       INNER JOIN transaction_taxes tt
+         ON tt.id = ob.entity_id
+       WHERE ob.workspace_user_id = ?
+         AND ob.entity_type = 'transaction_tax'
+         AND ob.status IN ('pending', 'failed')
+         AND tt.transaction_id IN (${ph})
+       ORDER BY ob.created_at ASC, ob.id ASC`,
+      userId,
+      ...transactionIds,
+    );
+    if (outboxItems.length === 0) {
+      return { outboxItems: [], taxes: [] };
+    }
+    const taxRows = await db.getAllAsync<TransactionTaxRow>(
+      `SELECT tt.*
+       FROM transaction_taxes tt
+       INNER JOIN sync_outbox ob
+         ON ob.entity_type = 'transaction_tax'
+        AND ob.entity_id = tt.id
+       WHERE ob.workspace_user_id = ?
+         AND ob.status IN ('pending', 'failed')
+         AND tt.transaction_id IN (${ph})
+       ORDER BY tt.transaction_id ASC, tt.sort_order ASC, tt.id ASC`,
+      userId,
+      ...transactionIds,
+    );
+    const taxes = taxRows.map((r) => {
+      const mapped = mapTaxRowToSyncRecord(r);
+      if (mapped.taxType === 'other' && mapped.customName) {
+        mapped.customName = normalizeTaxCustomName(mapped.customName);
+        mapped.customNameKey = buildTaxCustomNameKey(mapped.customName);
+      }
+      return mapped;
+    });
+    return { outboxItems, taxes };
+  }
+
+  private async ensureRemoteActiveTaxBaselineTable(db: SqlDatabaseAdapter): Promise<void> {
+    await db.execAsync(`
+      CREATE TABLE IF NOT EXISTS transaction_tax_remote_active (
+        transaction_id TEXT NOT NULL,
+        tax_id TEXT NOT NULL,
+        PRIMARY KEY (transaction_id, tax_id)
+      );
+    `);
+  }
+
+  async getRemoteActiveTaxIds(
+    transactionIds: readonly string[],
+  ): Promise<Map<string, string[]>> {
+    const result = new Map<string, string[]>();
+    if (transactionIds.length === 0) return result;
+    const db = await this.getDb();
+    await this.ensureRemoteActiveTaxBaselineTable(db);
+    const ph = transactionIds.map(() => '?').join(', ');
+    const rows = await db.getAllAsync<{ transaction_id: string; tax_id: string }>(
+      `SELECT transaction_id, tax_id
+       FROM transaction_tax_remote_active
+       WHERE transaction_id IN (${ph})
+       ORDER BY transaction_id ASC, tax_id ASC`,
+      ...transactionIds,
+    );
+    for (const row of rows) {
+      const list = result.get(row.transaction_id) ?? [];
+      list.push(row.tax_id);
+      result.set(row.transaction_id, list);
+    }
+    return result;
+  }
+
+  async replaceRemoteActiveTaxIds(
+    transactionId: string,
+    activeIds: readonly string[],
+  ): Promise<void> {
+    const db = await this.getDb();
+    await this.ensureRemoteActiveTaxBaselineTable(db);
+    const deduped = Array.from(new Set(activeIds.filter((id) => id.trim().length > 0))).sort();
+    await runInSerializedTransaction(db, async () => {
+      await db.runAsync(
+        'DELETE FROM transaction_tax_remote_active WHERE transaction_id = ?',
+        transactionId,
+      );
+      for (const taxId of deduped) {
+        await db.runAsync(
+          `INSERT OR REPLACE INTO transaction_tax_remote_active (transaction_id, tax_id)
+           VALUES (?, ?)`,
+          transactionId,
+          taxId,
+        );
+      }
+    });
+  }
+
+  async upsertRemoteActiveTaxId(
+    transactionId: string,
+    taxId: string,
+    isActive: boolean,
+  ): Promise<void> {
+    const db = await this.getDb();
+    await this.ensureRemoteActiveTaxBaselineTable(db);
+    if (isActive) {
+      await db.runAsync(
+        `INSERT OR REPLACE INTO transaction_tax_remote_active (transaction_id, tax_id)
+         VALUES (?, ?)`,
+        transactionId,
+        taxId,
+      );
+    } else {
+      await db.runAsync(
+        `DELETE FROM transaction_tax_remote_active
+         WHERE transaction_id = ? AND tax_id = ?`,
+        transactionId,
+        taxId,
+      );
+    }
+  }
+
+  async getOpenSyncConflicts(): Promise<SyncConflictRecord[]> {
+    const db = await this.getDb();
+    if (!(await hasTable(db, 'sync_conflicts'))) return [];
+    const rows = await db.getAllAsync<SyncConflictRow>(
+      `SELECT * FROM sync_conflicts
+       WHERE status = 'open'
+       ORDER BY created_at DESC, id ASC`,
+    );
+    return rows
+      .map(mapSyncConflictRow)
+      .filter((record): record is SyncConflictRecord => record !== null);
+  }
+
+  async getOpenSyncConflictsForTransaction(transactionId: string): Promise<SyncConflictRecord[]> {
+    const db = await this.getDb();
+    if (!(await hasTable(db, 'sync_conflicts'))) return [];
+    const rows = await db.getAllAsync<SyncConflictRow>(
+      `SELECT * FROM sync_conflicts
+       WHERE transaction_id = ? AND status = 'open'
+       ORDER BY created_at DESC, id ASC`,
+      transactionId,
+    );
+    return rows
+      .map(mapSyncConflictRow)
+      .filter((record): record is SyncConflictRecord => record !== null);
+  }
+
+  async recordSyncConflict(input: UpsertConflictInput): Promise<SyncConflictRecord | null> {
+    const db = await this.getDb();
+    let result: SyncConflictRecord | null = null;
+    await runInSerializedTransaction(db, async () => {
+      result = await upsertSyncConflictRowInTx(db, input);
+    });
+    return result;
+  }
+
+  async applyPushTaxRejectionAtomic(params: {
+    outboxIds: readonly string[];
+    conflict: UpsertConflictInput;
+    authoritativeRemoteTransaction?: (Omit<Transaction, 'tagIds'> & { deletedAt: string | null }) | null;
+    authoritativeRemoteTaxes?: TransactionTaxSyncRecord[];
+  }): Promise<SyncConflictRecord | null> {
+    const db = await this.getDb();
+    let recorded: SyncConflictRecord | null = null;
+
+    await runInSerializedTransaction(db, async () => {
+      recorded = await upsertSyncConflictRowInTx(db, params.conflict);
+
+      const hasTaxesTable = await hasTable(db, 'transaction_taxes');
+      if (hasTaxesTable && params.authoritativeRemoteTaxes) {
+        for (const rawTax of params.authoritativeRemoteTaxes) {
+          if (rawTax.deletedAt === null) continue;
+          const normalized = normalizeIncomingTaxRecord(rawTax);
+          if (!normalized) continue;
+          await db.runAsync(
+            `UPDATE transaction_taxes SET deleted_at = ?, updated_at = ? WHERE id = ?`,
+            normalized.deletedAt,
+            normalized.updatedAt,
+            normalized.id,
+          );
+        }
+      }
+
+      if (params.authoritativeRemoteTransaction) {
+        const tx = params.authoritativeRemoteTransaction;
+        const existing = await db.getFirstAsync<Pick<TransactionRow, 'id'>>(
+          'SELECT id FROM transactions WHERE id = ? LIMIT 1',
+          tx.id,
+        );
+        if (existing) {
+          await db.runAsync(
+            `UPDATE transactions
+             SET type = ?, amount_minor = ?, currency_code = ?, deleted_at = ?, updated_at = ?
+             WHERE id = ?`,
+            tx.type,
+            tx.amountMinor,
+            tx.currencyCode,
+            tx.deletedAt,
+            tx.updatedAt,
+            tx.id,
+          );
+        }
+      }
+
+      if (params.outboxIds.length > 0) {
+        const ph = params.outboxIds.map(() => '?').join(', ');
+        await db.runAsync(`DELETE FROM sync_outbox WHERE id IN (${ph})`, ...params.outboxIds);
+      }
+    });
+
+    return recorded;
+  }
+
+  async resolveSyncConflict(params: {
+    conflictId: string;
+    resolution: SyncConflictResolution;
+    updatedAt?: string;
+  }): Promise<SyncConflictRecord> {
+    const db = await this.getDb();
+    let resolvedRecord: SyncConflictRecord | null = null;
+
+    await runInSerializedTransaction(db, async () => {
+      if (!(await hasTable(db, 'sync_conflicts'))) {
+        throw new Error('Conflict storage is unavailable.');
+      }
+      const row = await db.getFirstAsync<SyncConflictRow>(
+        'SELECT * FROM sync_conflicts WHERE id = ? LIMIT 1',
+        params.conflictId,
+      );
+      if (!row) {
+        throw new Error('Sync conflict record not found.');
+      }
+      if (row.status === 'resolved') {
+        throw new Error('This conflict has already been resolved.');
+      }
+
+      const conflict = mapSyncConflictRow(row);
+      if (!conflict) {
+        throw new Error('Sync conflict payload is unreadable and cannot be resolved automatically.');
+      }
+      const now = params.updatedAt ?? new Date().toISOString();
+      const hasTaxesTable = await hasTable(db, 'transaction_taxes');
+
+      if (params.resolution === 'kept_remote') {
+        if (!conflict.remotePayload) {
+          throw new Error('No synced remote snapshot is available to keep.');
+        }
+        const remote = conflict.remotePayload;
+        const normalizedRemoteTaxes: TransactionTaxSyncRecord[] = [];
+        const seenRemoteStd = new Set<string>();
+        const seenRemoteCustom = new Set<string>();
+        let remoteActiveSum = 0;
+
+        for (const rawTax of remote.taxComponents) {
+          const norm = normalizeIncomingTaxRecord(rawTax);
+          if (!norm) {
+            throw new Error('Synced remote tax snapshot contains an invalid component.');
+          }
+          if (norm.transactionId !== conflict.transactionId) {
+            throw new Error('Synced remote tax snapshot references a different transaction.');
+          }
+          if (norm.deletedAt === null) {
+            if (norm.taxType === 'other' && norm.customNameKey) {
+              if (seenRemoteCustom.has(norm.customNameKey)) {
+                throw new Error(
+                  `Synced remote tax snapshot contains duplicate custom tax "${norm.customName}".`,
+                );
+              }
+              seenRemoteCustom.add(norm.customNameKey);
+            } else {
+              if (seenRemoteStd.has(norm.taxType)) {
+                throw new Error(
+                  `Synced remote tax snapshot contains duplicate ${norm.taxType.toUpperCase()} component.`,
+                );
+              }
+              seenRemoteStd.add(norm.taxType);
+            }
+            remoteActiveSum += norm.amountMinor;
+          }
+          normalizedRemoteTaxes.push(norm);
+        }
+
+        const remoteHasActiveTaxes = seenRemoteStd.size > 0 || seenRemoteCustom.size > 0;
+        let existingTxRow: Pick<TransactionRow, 'id' | 'type' | 'amount_minor' | 'deleted_at'> | null =
+          null;
+        if (remote.transaction) {
+          if (remote.transaction.id !== conflict.transactionId) {
+            throw new Error('Synced remote transaction snapshot does not match this conflict.');
+          }
+          existingTxRow = await db.getFirstAsync<
+            Pick<TransactionRow, 'id' | 'type' | 'amount_minor' | 'deleted_at'>
+          >(
+            'SELECT id, type, amount_minor, deleted_at FROM transactions WHERE id = ? LIMIT 1',
+            remote.transaction.id,
+          );
+          if (!existingTxRow) {
+            throw new Error('Parent transaction no longer exists locally.');
+          }
+          if (remoteHasActiveTaxes) {
+            if (remote.transaction.deletedAt !== null) {
+              throw new Error(
+                'Synced remote snapshot has active taxes on a deleted transaction.',
+              );
+            }
+            if (remote.transaction.type !== 'income' && remote.transaction.type !== 'expense') {
+              throw new Error(
+                'Synced remote snapshot has active taxes on an unsupported transaction type.',
+              );
+            }
+            if (remoteActiveSum > remote.transaction.amountMinor) {
+              throw new Error(
+                'Synced remote tax breakdown exceeds the remote transaction total.',
+              );
+            }
+          }
+        } else if (remoteHasActiveTaxes) {
+          existingTxRow = await db.getFirstAsync<
+            Pick<TransactionRow, 'id' | 'type' | 'amount_minor' | 'deleted_at'>
+          >(
+            'SELECT id, type, amount_minor, deleted_at FROM transactions WHERE id = ? LIMIT 1',
+            conflict.transactionId,
+          );
+          if (!existingTxRow || existingTxRow.deleted_at !== null) {
+            throw new Error('Parent transaction is missing or deleted locally.');
+          }
+          if (existingTxRow.type !== 'income' && existingTxRow.type !== 'expense') {
+            throw new Error(
+              'Tax breakdown is only supported for income and expense transactions.',
+            );
+          }
+          if (remoteActiveSum > existingTxRow.amount_minor) {
+            throw new Error(
+              'Synced remote tax breakdown exceeds the current transaction total.',
+            );
+          }
+        }
+
+        if (hasTaxesTable) {
+          const localActiveRows = await db.getAllAsync<TransactionTaxRow>(
+            'SELECT * FROM transaction_taxes WHERE transaction_id = ? AND deleted_at IS NULL',
+            conflict.transactionId,
+          );
+          const remoteActiveById = new Map<string, TransactionTaxSyncRecord>();
+          for (const rt of normalizedRemoteTaxes) {
+            if (rt.deletedAt === null) remoteActiveById.set(rt.id, rt);
+          }
+
+          // Phase 1: staged release — soft-delete local active rows not kept active in remote
+          // OR whose unique slot (tax_type / custom_name_key) changed (handles 2-way and N-way
+          // slot swaps safely without ID churn). Lower retained same-slot rows whose amount shrunk
+          // so Phase 2 parent updates never trip trg_tx_guard_active_taxes.
+          for (const lr of localActiveRows) {
+            const rt = remoteActiveById.get(lr.id);
+            const slotChanged =
+              rt !== undefined &&
+              (rt.taxType !== lr.tax_type ||
+                (rt.customNameKey ?? null) !== (lr.custom_name_key ?? null));
+            if (!rt || slotChanged) {
+              await db.runAsync(
+                `UPDATE transaction_taxes SET deleted_at = ?, updated_at = ? WHERE id = ?`,
+                now,
+                now,
+                lr.id,
+              );
+            } else if (rt.amountMinor < lr.amount_minor) {
+              await db.runAsync(
+                `UPDATE transaction_taxes SET amount_minor = ?, updated_at = ? WHERE id = ?`,
+                rt.amountMinor,
+                rt.updatedAt,
+                lr.id,
+              );
+            }
+          }
+        }
+
+        // Phase 2: apply remote transaction snapshot if present
+        if (remote.transaction) {
+          await db.runAsync(
+            `UPDATE transactions
+             SET type = ?, amount_minor = ?, currency_code = ?, deleted_at = ?, updated_at = ?
+             WHERE id = ?`,
+            remote.transaction.type,
+            remote.transaction.amountMinor,
+            remote.transaction.currencyCode,
+            remote.transaction.deletedAt,
+            remote.transaction.updatedAt,
+            remote.transaction.id,
+          );
+        }
+
+        // Phase 3: upsert all remote tax components (recomputed keys, original IDs & created_at preserved)
+        if (hasTaxesTable) {
+          for (const rt of normalizedRemoteTaxes) {
+            await db.runAsync(
+              `INSERT INTO transaction_taxes (
+                id, transaction_id, tax_type, custom_name, custom_name_key,
+                amount_minor, sort_order, deleted_at, created_at, updated_at
+              ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+              ON CONFLICT(id) DO UPDATE SET
+                tax_type = excluded.tax_type,
+                custom_name = excluded.custom_name,
+                custom_name_key = excluded.custom_name_key,
+                amount_minor = excluded.amount_minor,
+                sort_order = excluded.sort_order,
+                deleted_at = excluded.deleted_at,
+                updated_at = excluded.updated_at`,
+              rt.id,
+              rt.transactionId,
+              rt.taxType,
+              rt.customName,
+              rt.customNameKey,
+              rt.amountMinor,
+              rt.sortOrder,
+              rt.deletedAt,
+              rt.createdAt,
+              rt.updatedAt,
+            );
+          }
+        }
+      } else if (params.resolution === 'replaced_remote') {
+        if (!hasTaxesTable) {
+          throw new Error('Tax storage is unavailable.');
+        }
+        const parentTx = await db.getFirstAsync<TransactionRow>(
+          'SELECT * FROM transactions WHERE id = ? LIMIT 1',
+          conflict.transactionId,
+        );
+        if (!parentTx || parentTx.deleted_at !== null) {
+          throw new Error('Cannot apply saved tax breakdown because the transaction was deleted.');
+        }
+        if (parentTx.type !== 'income' && parentTx.type !== 'expense') {
+          throw new Error('Tax breakdown is only supported for income and expense transactions.');
+        }
+
+        const localActiveDesired: TransactionTaxSyncRecord[] = [];
+        const seenStd = new Set<string>();
+        const seenCustom = new Set<string>();
+        let desiredSum = 0;
+
+        for (const rawTax of conflict.localPayload.taxComponents) {
+          if (rawTax.deletedAt !== null) continue;
+          const norm = normalizeIncomingTaxRecord(rawTax);
+          if (!norm) {
+            throw new Error('Saved local tax breakdown contains an invalid component.');
+          }
+          if (norm.taxType === 'other' && norm.customNameKey) {
+            if (seenCustom.has(norm.customNameKey)) {
+              throw new Error(`Duplicate custom tax name "${norm.customName}".`);
+            }
+            seenCustom.add(norm.customNameKey);
+          } else {
+            if (seenStd.has(norm.taxType)) {
+              throw new Error(`Duplicate ${norm.taxType.toUpperCase()} tax component.`);
+            }
+            seenStd.add(norm.taxType);
+          }
+          desiredSum += norm.amountMinor;
+          localActiveDesired.push(norm);
+        }
+
+        if (desiredSum > parentTx.amount_minor) {
+          throw new Error(
+            'Saved tax breakdown exceeds the current transaction total. Edit the transaction to adjust.',
+          );
+        }
+
+        const currentActiveRows = await db.getAllAsync<TransactionTaxRow>(
+          'SELECT * FROM transaction_taxes WHERE transaction_id = ? AND deleted_at IS NULL',
+          conflict.transactionId,
+        );
+        const desiredIds = new Set(localActiveDesired.map((t) => t.id));
+
+        // Phase 1: tombstone rows not in desired active set (or swapped type/name slot)
+        for (const cur of currentActiveRows) {
+          const match = localActiveDesired.find((d) => d.id === cur.id);
+          const slotChanged =
+            match &&
+            (match.taxType !== cur.tax_type ||
+              (match.customNameKey ?? null) !== (cur.custom_name_key ?? null));
+          if (!desiredIds.has(cur.id) || slotChanged) {
+            await db.runAsync(
+              'UPDATE transaction_taxes SET deleted_at = ?, updated_at = ? WHERE id = ?',
+              now,
+              now,
+              cur.id,
+            );
+            await enqueueOutboxChangeIfLinked(db, {
+              entityType: 'transaction_tax',
+              entityId: cur.id,
+              operation: 'delete',
+              localUpdatedAt: now,
+            });
+          }
+        }
+
+        // Phase 2: lower any retained rows whose amounts decreased
+        for (const d of localActiveDesired) {
+          const cur = currentActiveRows.find((r) => r.id === d.id);
+          if (cur && d.amountMinor < cur.amount_minor) {
+            await db.runAsync(
+              'UPDATE transaction_taxes SET amount_minor = ?, updated_at = ? WHERE id = ?',
+              d.amountMinor,
+              now,
+              d.id,
+            );
+          }
+        }
+
+        // Phase 3: upsert all desired active rows with fresh timestamp & enqueue outbox
+        for (const d of localActiveDesired) {
+          await db.runAsync(
+            `INSERT INTO transaction_taxes (
+              id, transaction_id, tax_type, custom_name, custom_name_key,
+              amount_minor, sort_order, deleted_at, created_at, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, NULL, ?, ?)
+            ON CONFLICT(id) DO UPDATE SET
+              tax_type = excluded.tax_type,
+              custom_name = excluded.custom_name,
+              custom_name_key = excluded.custom_name_key,
+              amount_minor = excluded.amount_minor,
+              sort_order = excluded.sort_order,
+              deleted_at = NULL,
+              updated_at = excluded.updated_at`,
+            d.id,
+            conflict.transactionId,
+            d.taxType,
+            d.customName,
+            d.customNameKey,
+            d.amountMinor,
+            d.sortOrder,
+            d.createdAt || now,
+            now,
+          );
+          await enqueueOutboxChangeIfLinked(db, {
+            entityType: 'transaction_tax',
+            entityId: d.id,
+            operation: 'upsert',
+            localUpdatedAt: now,
+          });
+        }
+      }
+
+      await db.runAsync(
+        `UPDATE sync_conflicts
+         SET status = 'resolved',
+             resolution = ?,
+             resolved_at = ?,
+             updated_at = ?
+         WHERE id = ?`,
+        params.resolution,
+        now,
+        now,
+        params.conflictId,
+      );
+
+      const updatedRow = await db.getFirstAsync<SyncConflictRow>(
+        'SELECT * FROM sync_conflicts WHERE id = ? LIMIT 1',
+        params.conflictId,
+      );
+      if (!updatedRow) {
+        throw new Error('Failed to load resolved conflict record.');
+      }
+      resolvedRecord = mapSyncConflictRow(updatedRow);
+    });
+
+    if (!resolvedRecord) {
+      throw new Error('Failed to resolve sync conflict.');
+    }
+    return resolvedRecord;
+  }
+
+  async pruneResolvedSyncConflicts(olderThanDays = 30): Promise<number> {
+    const db = await this.getDb();
+    if (!(await hasTable(db, 'sync_conflicts'))) return 0;
+    const cutoff = new Date(Date.now() - Math.max(1, olderThanDays) * 86_400_000).toISOString();
+    const result = await db.runAsync(
+      `DELETE FROM sync_conflicts
+       WHERE status = 'resolved'
+         AND resolved_at IS NOT NULL
+         AND resolved_at < ?`,
+      cutoff,
+    );
+    return result.changes ?? 0;
+  }
+
   async applyRemoteBundle(bundle: RemoteSyncPullBundle): Promise<void> {
     const db = await this.getDb();
 
@@ -720,6 +1601,8 @@ export class SQLiteSyncRepository implements ISyncRepository {
       const hasPotOpsTable = await hasTable(db, 'savings_pot_operations');
       const hasPotSpendTxCol =
         hasPotOpsTable && (await hasColumn(db, 'savings_pot_operations', 'transaction_id'));
+      const hasTaxesTable = await hasTable(db, 'transaction_taxes');
+      const hasConflictsTable = await hasTable(db, 'sync_conflicts');
       if (bundle.profile) {
         const current = await db.getFirstAsync<AppSettingsRow>('SELECT * FROM app_settings WHERE id = 1 LIMIT 1');
         const currentUpdatedAt = current?.updated_at ?? '';
@@ -1177,17 +2060,204 @@ export class SQLiteSyncRepository implements ISyncRepository {
         }
       }
 
+      // Pre-pass: tombstone existing local transaction_taxes deleted remotely BEFORE
+      // updating/deleting parent transactions so trg_tx_guard_active_taxes allows transitions.
+      const preTombstonedTaxIds = new Set<string>();
+      const incomingTaxesByTxId = new Map<string, TransactionTaxSyncRecord[]>();
+      if (hasTaxesTable) {
+        if ((bundle.transactionTaxes ?? []).length > 0) {
+          await this.ensureRemoteActiveTaxBaselineTable(db);
+          for (const rawTax of bundle.transactionTaxes ?? []) {
+            if (!rawTax.id || !rawTax.transactionId) continue;
+            if (rawTax.deletedAt === null) {
+              await db.runAsync(
+                `INSERT OR REPLACE INTO transaction_tax_remote_active (transaction_id, tax_id)
+                 VALUES (?, ?)`,
+                rawTax.transactionId,
+                rawTax.id,
+              );
+            } else {
+              await db.runAsync(
+                `DELETE FROM transaction_tax_remote_active
+                 WHERE transaction_id = ? AND tax_id = ?`,
+                rawTax.transactionId,
+                rawTax.id,
+              );
+            }
+          }
+        }
+        for (const rawTax of bundle.transactionTaxes ?? []) {
+          const normalized = normalizeIncomingTaxRecord(rawTax);
+          if (!normalized) continue;
+          const bucket = incomingTaxesByTxId.get(normalized.transactionId) ?? [];
+          bucket.push(normalized);
+          incomingTaxesByTxId.set(normalized.transactionId, bucket);
+
+          if (normalized.deletedAt === null) continue;
+          const existing = await db.getFirstAsync<
+            Pick<TransactionTaxRow, 'id' | 'updated_at' | 'deleted_at'>
+          >(
+            'SELECT id, updated_at, deleted_at FROM transaction_taxes WHERE id = ? LIMIT 1',
+            normalized.id,
+          );
+          if (!existing) continue;
+          const existingStamp = existing.deleted_at ?? existing.updated_at;
+          const incomingStamp = normalized.deletedAt ?? normalized.updatedAt;
+          if (existingStamp > incomingStamp) continue;
+
+          await db.runAsync(
+            `UPDATE transaction_taxes
+             SET deleted_at = ?, updated_at = ?
+             WHERE id = ?`,
+            normalized.deletedAt,
+            normalized.updatedAt,
+            normalized.id,
+          );
+          preTombstonedTaxIds.add(normalized.id);
+        }
+      }
+
       const appliedTxIds = new Set<string>();
+      const skippedConflictTxIds = new Set<string>();
       for (const tx of bundle.transactions) {
         const existing = await db.getFirstAsync<
-          Pick<TransactionRow, 'id' | 'currency_code' | 'updated_at' | 'deleted_at'>
+          Pick<TransactionRow, 'id' | 'type' | 'amount_minor' | 'currency_code' | 'updated_at' | 'deleted_at'>
         >(
-          'SELECT id, currency_code, updated_at, deleted_at FROM transactions WHERE id = ? LIMIT 1',
+          'SELECT id, type, amount_minor, currency_code, updated_at, deleted_at FROM transactions WHERE id = ? LIMIT 1',
           tx.id,
         );
         const existingStamp = existing ? (existing.deleted_at ?? existing.updated_at) : '';
         const incomingStamp = tx.deletedAt ?? tx.updatedAt;
         if (existing && existingStamp > incomingStamp) continue;
+
+        // Guard active local transaction_taxes before updating/deleting parent transaction
+        if (hasTaxesTable && existing) {
+          const localActiveTaxes = await db.getAllAsync<TransactionTaxRow>(
+            'SELECT * FROM transaction_taxes WHERE transaction_id = ? AND deleted_at IS NULL',
+            tx.id,
+          );
+          if (localActiveTaxes.length > 0) {
+            const localTaxSum = localActiveTaxes.reduce((sum, r) => sum + r.amount_minor, 0);
+            const isInvalidParentType = tx.type !== 'income' && tx.type !== 'expense';
+            const parentDeleted = tx.deletedAt !== null;
+            const amountShrunkBelowSum = !parentDeleted && !isInvalidParentType && tx.amountMinor < localTaxSum;
+
+            if (parentDeleted || isInvalidParentType || amountShrunkBelowSum) {
+              const localTaxIds = localActiveTaxes.map((r) => r.id);
+              const ph = localTaxIds.map(() => '?').join(', ');
+              const unpushedRows = await db.getAllAsync<Pick<SyncOutboxRow, 'entity_id'>>(
+                `SELECT entity_id FROM sync_outbox
+                 WHERE entity_type = 'transaction_tax'
+                   AND status IN ('pending', 'failed')
+                   AND entity_id IN (${ph})`,
+                ...localTaxIds,
+              );
+
+              if (unpushedRows.length > 0 && hasConflictsTable) {
+                const localSnapshot = await buildLocalTaxConflictSnapshot(db, tx.id, tx.id);
+                const remoteTaxes = sortTaxComponentsForSnapshot(
+                  incomingTaxesByTxId.get(tx.id) ?? [],
+                );
+                const remoteSnapshot: TaxConflictSnapshot = {
+                  schemaVersion: 1,
+                  offendingEntityId: tx.id,
+                  transaction: {
+                    id: tx.id,
+                    type: tx.type,
+                    amountMinor: tx.amountMinor,
+                    currencyCode: tx.currencyCode,
+                    updatedAt: tx.updatedAt,
+                    deletedAt: tx.deletedAt,
+                  },
+                  taxComponents: remoteTaxes,
+                };
+                await upsertSyncConflictRowInTx(db, {
+                  entityType: 'transaction',
+                  entityId: tx.id,
+                  transactionId: tx.id,
+                  direction: 'pull_blocked',
+                  reasonCode: amountShrunkBelowSum
+                    ? 'tax_sum_exceeds_total'
+                    : 'tax_parent_inactive_or_invalid_type',
+                  message: amountShrunkBelowSum
+                    ? 'A synced change lowered this transaction total below your pending local tax breakdown.'
+                    : 'A synced change deleted or changed the type of a transaction with pending local tax edits.',
+                  localPayload: localSnapshot,
+                  remotePayload: remoteSnapshot,
+                });
+                skippedConflictTxIds.add(tx.id);
+                continue;
+              }
+
+              if (parentDeleted || isInvalidParentType) {
+                const stamp = tx.deletedAt ?? tx.updatedAt;
+                await db.runAsync(
+                  `UPDATE transaction_taxes
+                   SET deleted_at = ?, updated_at = ?
+                   WHERE transaction_id = ? AND deleted_at IS NULL`,
+                  stamp,
+                  stamp,
+                  tx.id,
+                );
+              } else if (amountShrunkBelowSum) {
+                // Check if incoming active taxes in the same bundle bring the sum within tx.amountMinor
+                const bundleTaxesForTx = incomingTaxesByTxId.get(tx.id) ?? [];
+                const projected = new Map<string, number>();
+                for (const lt of localActiveTaxes) projected.set(lt.id, lt.amount_minor);
+                const reductions: TransactionTaxSyncRecord[] = [];
+                for (const bt of bundleTaxesForTx) {
+                  if (bt.deletedAt !== null) {
+                    projected.delete(bt.id);
+                  } else if (projected.has(bt.id) && bt.amountMinor < (projected.get(bt.id) ?? 0)) {
+                    projected.set(bt.id, bt.amountMinor);
+                    reductions.push(bt);
+                  }
+                }
+                const projectedSum = Array.from(projected.values()).reduce((s, v) => s + v, 0);
+                if (projectedSum <= tx.amountMinor) {
+                  for (const red of reductions) {
+                    await db.runAsync(
+                      `UPDATE transaction_taxes SET amount_minor = ?, updated_at = ? WHERE id = ?`,
+                      red.amountMinor,
+                      red.updatedAt,
+                      red.id,
+                    );
+                  }
+                } else if (hasConflictsTable) {
+                  const localSnapshot = await buildLocalTaxConflictSnapshot(db, tx.id, tx.id);
+                  const remoteSnapshot: TaxConflictSnapshot = {
+                    schemaVersion: 1,
+                    offendingEntityId: tx.id,
+                    transaction: {
+                      id: tx.id,
+                      type: tx.type,
+                      amountMinor: tx.amountMinor,
+                      currencyCode: tx.currencyCode,
+                      updatedAt: tx.updatedAt,
+                      deletedAt: tx.deletedAt,
+                    },
+                    taxComponents: sortTaxComponentsForSnapshot(bundleTaxesForTx),
+                  };
+                  await upsertSyncConflictRowInTx(db, {
+                    entityType: 'transaction',
+                    entityId: tx.id,
+                    transactionId: tx.id,
+                    direction: 'pull_blocked',
+                    reasonCode: 'tax_sum_exceeds_total',
+                    message:
+                      'A synced change lowered this transaction total below its existing tax breakdown.',
+                    localPayload: localSnapshot,
+                    remotePayload: remoteSnapshot,
+                  });
+                  skippedConflictTxIds.add(tx.id);
+                  continue;
+                } else {
+                  continue;
+                }
+              }
+            }
+          }
+        }
 
         let resolvedAccountId: string | null = tx.accountId ?? null;
         let resolvedAccType: AccountRow['type'] | null = null;
@@ -1329,6 +2399,217 @@ export class SQLiteSyncRepository implements ISyncRepository {
           tx.updatedAt,
         );
         appliedTxIds.add(tx.id);
+      }
+
+      // Apply incoming transaction_taxes AFTER parent transactions.
+      // Never auto-resolve open sync_conflicts here — preserve original conflict snapshots.
+      if (hasTaxesTable && (bundle.transactionTaxes ?? []).length > 0) {
+        for (const rawTax of bundle.transactionTaxes ?? []) {
+          if (preTombstonedTaxIds.has(rawTax.id)) continue;
+          if (skippedConflictTxIds.has(rawTax.transactionId)) continue;
+
+          const normalized = normalizeIncomingTaxRecord(rawTax);
+          if (!normalized) {
+            if (hasConflictsTable && rawTax.taxType === 'other' && rawTax.deletedAt === null) {
+              const parentCheck = await db.getFirstAsync<Pick<TransactionRow, 'id'>>(
+                'SELECT id FROM transactions WHERE id = ? LIMIT 1',
+                rawTax.transactionId,
+              );
+              if (parentCheck) {
+                const localSnapshot = await buildLocalTaxConflictSnapshot(
+                  db,
+                  rawTax.transactionId,
+                  rawTax.id,
+                );
+                await upsertSyncConflictRowInTx(db, {
+                  entityType: 'transaction_tax',
+                  entityId: rawTax.id,
+                  transactionId: rawTax.transactionId,
+                  direction: 'pull_blocked',
+                  reasonCode: 'tax_custom_name_invalid',
+                  message: 'A synced custom tax component had an invalid or reserved name.',
+                  localPayload: localSnapshot,
+                  remotePayload: {
+                    schemaVersion: 1,
+                    offendingEntityId: rawTax.id,
+                    transaction: localSnapshot.transaction,
+                    taxComponents: [rawTax],
+                  },
+                });
+              }
+            }
+            continue;
+          }
+
+          const existing = await db.getFirstAsync<TransactionTaxRow>(
+            'SELECT * FROM transaction_taxes WHERE id = ? LIMIT 1',
+            normalized.id,
+          );
+          const existingStamp = existing ? (existing.deleted_at ?? existing.updated_at) : '';
+          const incomingStamp = normalized.deletedAt ?? normalized.updatedAt;
+          if (existing && existingStamp > incomingStamp) continue;
+
+          const parentTx = await db.getFirstAsync<TransactionRow>(
+            'SELECT * FROM transactions WHERE id = ? LIMIT 1',
+            normalized.transactionId,
+          );
+          if (!parentTx) continue;
+
+          if (normalized.deletedAt !== null) {
+            await db.runAsync(
+              `INSERT INTO transaction_taxes (
+                id, transaction_id, tax_type, custom_name, custom_name_key,
+                amount_minor, sort_order, deleted_at, created_at, updated_at
+              ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+              ON CONFLICT(id) DO UPDATE SET
+                deleted_at = excluded.deleted_at,
+                updated_at = excluded.updated_at`,
+              normalized.id,
+              normalized.transactionId,
+              normalized.taxType,
+              normalized.customName,
+              normalized.customNameKey,
+              normalized.amountMinor,
+              normalized.sortOrder,
+              normalized.deletedAt,
+              normalized.createdAt,
+              normalized.updatedAt,
+            );
+            continue;
+          }
+
+          if (
+            parentTx.deleted_at !== null ||
+            (parentTx.type !== 'income' && parentTx.type !== 'expense')
+          ) {
+            if (hasConflictsTable) {
+              const localSnapshot = await buildLocalTaxConflictSnapshot(
+                db,
+                normalized.transactionId,
+                normalized.id,
+              );
+              await upsertSyncConflictRowInTx(db, {
+                entityType: 'transaction_tax',
+                entityId: normalized.id,
+                transactionId: normalized.transactionId,
+                direction: 'pull_blocked',
+                reasonCode: 'tax_parent_inactive_or_invalid_type',
+                message:
+                  'A synced tax component could not be applied because the transaction is deleted or unsupported.',
+                localPayload: localSnapshot,
+                remotePayload: {
+                  schemaVersion: 1,
+                  offendingEntityId: normalized.id,
+                  transaction: localSnapshot.transaction,
+                  taxComponents: sortTaxComponentsForSnapshot(
+                    incomingTaxesByTxId.get(normalized.transactionId) ?? [normalized],
+                  ),
+                },
+              });
+            }
+            continue;
+          }
+
+          const otherActiveTaxes = await db.getAllAsync<TransactionTaxRow>(
+            `SELECT * FROM transaction_taxes
+             WHERE transaction_id = ? AND deleted_at IS NULL AND id != ?`,
+            normalized.transactionId,
+            normalized.id,
+          );
+
+          const collision = otherActiveTaxes.find((other) =>
+            normalized.taxType === 'other'
+              ? other.tax_type === 'other' && other.custom_name_key === normalized.customNameKey
+              : other.tax_type === normalized.taxType,
+          );
+          if (collision) {
+            if (hasConflictsTable) {
+              const localSnapshot = await buildLocalTaxConflictSnapshot(
+                db,
+                normalized.transactionId,
+                normalized.id,
+              );
+              await upsertSyncConflictRowInTx(db, {
+                entityType: 'transaction_tax',
+                entityId: normalized.id,
+                transactionId: normalized.transactionId,
+                direction: 'pull_blocked',
+                reasonCode:
+                  normalized.taxType === 'other'
+                    ? 'tax_duplicate_custom_name'
+                    : 'tax_duplicate_standard',
+                message:
+                  normalized.taxType === 'other'
+                    ? `A synced custom tax "${normalized.customName}" conflicts with an existing tax entry.`
+                    : `A synced ${normalized.taxType.toUpperCase()} component conflicts with an existing entry.`,
+                localPayload: localSnapshot,
+                remotePayload: {
+                  schemaVersion: 1,
+                  offendingEntityId: normalized.id,
+                  transaction: localSnapshot.transaction,
+                  taxComponents: sortTaxComponentsForSnapshot(
+                    incomingTaxesByTxId.get(normalized.transactionId) ?? [normalized],
+                  ),
+                },
+              });
+            }
+            continue;
+          }
+
+          const otherSum = otherActiveTaxes.reduce((s, r) => s + r.amount_minor, 0);
+          if (otherSum + normalized.amountMinor > parentTx.amount_minor) {
+            if (hasConflictsTable) {
+              const localSnapshot = await buildLocalTaxConflictSnapshot(
+                db,
+                normalized.transactionId,
+                normalized.id,
+              );
+              await upsertSyncConflictRowInTx(db, {
+                entityType: 'transaction_tax',
+                entityId: normalized.id,
+                transactionId: normalized.transactionId,
+                direction: 'pull_blocked',
+                reasonCode: 'tax_sum_exceeds_total',
+                message:
+                  'A synced tax edit would push combined taxes above the transaction total.',
+                localPayload: localSnapshot,
+                remotePayload: {
+                  schemaVersion: 1,
+                  offendingEntityId: normalized.id,
+                  transaction: localSnapshot.transaction,
+                  taxComponents: sortTaxComponentsForSnapshot(
+                    incomingTaxesByTxId.get(normalized.transactionId) ?? [normalized],
+                  ),
+                },
+              });
+            }
+            continue;
+          }
+
+          await db.runAsync(
+            `INSERT INTO transaction_taxes (
+              id, transaction_id, tax_type, custom_name, custom_name_key,
+              amount_minor, sort_order, deleted_at, created_at, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, NULL, ?, ?)
+            ON CONFLICT(id) DO UPDATE SET
+              tax_type = excluded.tax_type,
+              custom_name = excluded.custom_name,
+              custom_name_key = excluded.custom_name_key,
+              amount_minor = excluded.amount_minor,
+              sort_order = excluded.sort_order,
+              deleted_at = NULL,
+              updated_at = excluded.updated_at`,
+            normalized.id,
+            normalized.transactionId,
+            normalized.taxType,
+            normalized.customName,
+            normalized.customNameKey,
+            normalized.amountMinor,
+            normalized.sortOrder,
+            normalized.createdAt,
+            normalized.updatedAt,
+          );
+        }
       }
 
       for (const tt of bundle.transactionTags) {
@@ -1869,12 +3150,21 @@ export class SQLiteSyncRepository implements ISyncRepository {
 
     await runInSerializedTransaction(db, async () => {
       await db.runAsync('DELETE FROM sync_outbox');
+      if (await hasTable(db, 'sync_conflicts')) {
+        await db.runAsync('DELETE FROM sync_conflicts');
+      }
       await db.runAsync('DELETE FROM media_sync_map');
       if (await hasTable(db, 'savings_pot_operations')) {
         await db.runAsync('DELETE FROM savings_pot_operations');
       }
       if (await hasTable(db, 'savings_pots')) {
         await db.runAsync('DELETE FROM savings_pots');
+      }
+      if (await hasTable(db, 'transaction_tax_remote_active')) {
+        await db.runAsync('DELETE FROM transaction_tax_remote_active');
+      }
+      if (await hasTable(db, 'transaction_taxes')) {
+        await db.runAsync('DELETE FROM transaction_taxes');
       }
       await db.runAsync('DELETE FROM transaction_tags');
       await db.runAsync('DELETE FROM transfers');

@@ -55,18 +55,19 @@ export function CurrencyPickerModal({
     );
   }, [currencies, search, selectedCode]);
 
+  const handleClose = () => {
+    setSearch('');
+    onClose();
+  };
+
   return (
-    <BottomSheetModal
-      visible={visible}
-      onClose={onClose}
-      keyboardAvoiding
-      containerStyle={styles.sheetContainer}>
+    <BottomSheetModal visible={visible} onClose={handleClose} keyboardAvoiding>
       <View style={styles.sheetHeader}>
         <Text style={[styles.sheetTitle, { color: theme.text }]}>
           Select Currency
         </Text>
         <Pressable
-          onPress={onClose}
+          onPress={handleClose}
           hitSlop={8}
           accessibilityRole="button"
           accessibilityLabel="Close currency selector">
@@ -83,14 +84,18 @@ export function CurrencyPickerModal({
         <TextInput
           value={search}
           onChangeText={setSearch}
-          placeholder="Search currency"
+          placeholder="Search currency..."
           placeholderTextColor={theme.textMuted}
           style={[styles.searchInput, { color: theme.text }]}
           autoCapitalize="characters"
           autoCorrect={false}
         />
         {search.length > 0 ? (
-          <Pressable onPress={() => setSearch('')} hitSlop={6}>
+          <Pressable
+            onPress={() => setSearch('')}
+            hitSlop={6}
+            accessibilityRole="button"
+            accessibilityLabel="Clear currency search">
             <Ionicons name="close-circle" size={18} color={theme.textMuted} />
           </Pressable>
         ) : null}
@@ -99,8 +104,11 @@ export function CurrencyPickerModal({
       <FlatList
         data={filtered}
         keyExtractor={(item) => item.code}
-        keyboardShouldPersistTaps="handled"
         style={styles.list}
+        keyboardShouldPersistTaps="handled"
+        keyboardDismissMode="on-drag"
+        nestedScrollEnabled
+        showsVerticalScrollIndicator
         contentContainerStyle={styles.listContent}
         ListEmptyComponent={
           <Text style={[styles.emptyText, { color: theme.textSecondary }]}>
@@ -116,6 +124,8 @@ export function CurrencyPickerModal({
                 setSearch('');
                 onClose();
               }}
+              accessibilityRole="button"
+              accessibilityState={{ selected }}
               style={[
                 styles.row,
                 {
@@ -162,13 +172,11 @@ export function CurrencyPickerModal({
 }
 
 const styles = StyleSheet.create({
-  sheetContainer: {
-    maxHeight: '82%',
-  },
   sheetHeader: {
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'space-between',
+    flexShrink: 0,
   },
   sheetTitle: {
     fontSize: 18,
@@ -182,6 +190,7 @@ const styles = StyleSheet.create({
     borderWidth: 1,
     paddingHorizontal: Spacing.three - 2,
     minHeight: 42,
+    flexShrink: 0,
   },
   searchInput: {
     flex: 1,
@@ -189,11 +198,12 @@ const styles = StyleSheet.create({
     paddingVertical: 8,
   },
   list: {
-    maxHeight: 380,
+    flexShrink: 1,
+    flexGrow: 0,
   },
   listContent: {
     gap: Spacing.two,
-    paddingBottom: Spacing.two,
+    paddingBottom: Spacing.five,
   },
   row: {
     flexDirection: 'row',
@@ -204,15 +214,15 @@ const styles = StyleSheet.create({
     borderWidth: 1,
   },
   symbolBadge: {
-    width: 40,
-    height: 40,
+    width: 36,
+    height: 36,
     borderRadius: Radius.sm,
     alignItems: 'center',
     justifyContent: 'center',
     paddingHorizontal: 4,
   },
   symbolText: {
-    fontSize: 15,
+    fontSize: 14,
     fontWeight: '700',
   },
   rowText: {

@@ -10,9 +10,11 @@ import type {
   PaymentMethodRow,
   SavingsPotOperationRow,
   SavingsPotRow,
+  SyncConflictRow,
   SyncStateRow,
   TagRow,
   TransactionRow,
+  TransactionTaxRow,
   TransferRow,
 } from '@/types/database';
 import type {
@@ -24,18 +26,68 @@ import type {
   PaymentMethodRecord,
   SavingsPot,
   SavingsPotOperation,
+  SyncConflictRecord,
   SyncStateSnapshot,
   Tag,
+  TaxConflictSnapshot,
   Transaction,
+  TransactionTaxComponent,
   Transfer,
   UserEntitlement,
 } from '@/types/models';
+
+export function mapTransactionTaxRow(row: TransactionTaxRow): TransactionTaxComponent {
+  return {
+    id: row.id,
+    transactionId: row.transaction_id,
+    taxType: row.tax_type,
+    customName: row.custom_name ?? null,
+    customNameKey: row.custom_name_key ?? null,
+    amountMinor: row.amount_minor,
+    sortOrder: row.sort_order ?? 0,
+    createdAt: row.created_at,
+    updatedAt: row.updated_at,
+  };
+}
+
+export function mapSyncConflictRow(row: SyncConflictRow): SyncConflictRecord | null {
+  try {
+    const localPayload = JSON.parse(row.local_payload_json) as TaxConflictSnapshot;
+    const remotePayload = row.remote_payload_json
+      ? (JSON.parse(row.remote_payload_json) as TaxConflictSnapshot)
+      : null;
+    if (!localPayload || typeof localPayload !== 'object') {
+      return null;
+    }
+    return {
+      id: row.id,
+      entityType: row.entity_type,
+      entityId: row.entity_id,
+      transactionId: row.transaction_id,
+      direction: row.direction,
+      reasonCode: row.reason_code,
+      message: row.message,
+      localPayload,
+      remotePayload,
+      payloadHash: row.payload_hash,
+      status: row.status,
+      resolution: row.resolution ?? null,
+      attemptCount: row.attempt_count ?? 1,
+      createdAt: row.created_at,
+      updatedAt: row.updated_at,
+      resolvedAt: row.resolved_at ?? null,
+    };
+  } catch {
+    return null;
+  }
+}
 
 export function mapTransactionRow(
   row: TransactionRow,
   fallbackCurrencyCode: string = DEFAULT_CURRENCY_CODE,
   tagIds: string[] = [],
   savingsPotId: string | null = null,
+  taxComponents: TransactionTaxComponent[] = [],
 ): Transaction {
   return {
     id: row.id,
@@ -50,6 +102,7 @@ export function mapTransactionRow(
     paymentMethodId: row.payment_method_id ?? null,
     paymentMethod: row.payment_method?.trim() || 'Cash',
     tagIds,
+    taxComponents,
     transactionDate: row.transaction_date,
     note: row.note,
     createdAt: row.created_at,

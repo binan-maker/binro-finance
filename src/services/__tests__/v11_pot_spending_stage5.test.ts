@@ -89,7 +89,7 @@ describe('BinRo Stage 5 Savings Allocation & Expense-Spending Integration (V11)'
 
   test('upgrades V10 -> V11 non-destructively, rolls back failed V11 atomically, and enforces Stage 5 SQLite triggers & unique index', async () => {
     const version = await runMigrations(db);
-    expect(version).toBe(11);
+    expect(version).toBe(12);
 
     // 1. Non-destructive V10 -> V11 upgrade preserves pots, ops, transactions & transfers
     const v10Db = createBunSqliteAdapter();
@@ -130,7 +130,7 @@ describe('BinRo Stage 5 Savings Allocation & Expense-Spending Integration (V11)'
     });
 
     const upgraded = await runMigrations(v10Db);
-    expect(upgraded).toBe(11);
+    expect(upgraded).toBe(12);
     const v11Repos = createRepositories(async () => v10Db);
     expect((await v11Repos.savingsPots.getPotById(v10Pot.id))?.name).toBe('V10 Emergency');
     expect((await v11Repos.savingsPots.getAllOperations()).length).toBe(1);
@@ -1138,7 +1138,7 @@ describe('BinRo Stage 5 Savings Allocation & Expense-Spending Integration (V11)'
     });
 
     const exported = await repos.backup.exportAll('5.0.0');
-    expect(exported.schemaVersion).toBe(9);
+    expect(exported.schemaVersion).toBe(10);
     expect(exported.transactions[0]?.savingsPotId).toBe(pot.id);
     expect(
       exported.savingsPotOperations?.some(
