@@ -35,12 +35,19 @@ import type {
 } from '@/types/models';
 import {
   ACCOUNT_TYPE_LABELS,
+  buildAccountPreferenceKey,
   getEligiblePotsForExpense,
   isAccountEligibleForTransaction,
   resolvePreferredAccountForTransaction,
 } from '@/utils/accountSelection';
 import { getTodayISODate, isValidISODate } from '@/utils/date';
 import { formatMinorToMajorInput, formatMoney, parseMajorToMinor } from '@/utils/money';
+import {
+  getPreferredTransactionDefaults,
+  resolveAccountDefaultWithLegacyFallback,
+  resolveInitialTransactionDefaults,
+  type SmartDefaultsState,
+} from '@/utils/smartDefaults';
 import { validateTransactionInput } from '@/utils/validation';
 
 import { AccountPickerModal } from './AccountPickerModal';
@@ -71,6 +78,7 @@ interface TransactionFormProps {
   dateFormat: DateFormatPreference;
   accounts: readonly Account[];
   lastUsedAccountByTypeCurrency?: Readonly<Record<string, string>>;
+  smartDefaults?: SmartDefaultsState;
   categories: readonly Category[];
   tags: readonly Tag[];
   paymentMethods: readonly PaymentMethodRecord[];
@@ -102,6 +110,7 @@ export function TransactionForm({
   dateFormat,
   accounts,
   lastUsedAccountByTypeCurrency,
+  smartDefaults: smartDefaultsProp,
   categories,
   tags,
   paymentMethods,
@@ -123,6 +132,8 @@ export function TransactionForm({
   const setAccountDraftCurrency = useAppStore((s) => s.setAccountDraftCurrency);
   const savingsPots = useAppStore((s) => s.savingsPots);
   const savingsPotOperations = useAppStore((s) => s.savingsPotOperations);
+  const storeSmartDefaults = useAppStore((s) => s.smartDefaults);
+  const smartDefaults = smartDefaultsProp ?? storeSmartDefaults;
 
   const activeDraft =
     transactionDraft &&
@@ -133,11 +144,38 @@ export function TransactionForm({
       ? transactionDraft
       : null;
 
-  const initialCurrencyCode =
-    activeDraft?.currencyCode ?? initialValues?.currencyCode ?? defaultCurrencyCode;
   const allowArchivedAccountId = isEditing ? (initialValues?.accountId ?? null) : null;
   const initialType: TransactionType =
     activeDraft?.type ?? initialValues?.type ?? 'expense';
+
+  const initialSmartDefaults = useMemo(
+    () =>
+      resolveInitialTransactionDefaults({
+        isEditing,
+        hasActiveDraft: Boolean(activeDraft),
+        type: initialType,
+        explicitCurrencyCode: initialValues?.currencyCode ?? null,
+        explicitCategoryId: initialValues?.categoryId ?? null,
+        explicitAccountId: initialValues?.accountId ?? null,
+        explicitPaymentMethodId: initialValues?.paymentMethodId,
+        defaultCurrencyCode,
+        smartDefaults,
+        legacyLastUsedAccountMap: lastUsedAccountByTypeCurrency,
+        accounts,
+        categories,
+        paymentMethods,
+        validCurrencyCodes: currencies.map((c) => c.code),
+      }),
+    // Only snapshot initial defaults on mount; live draft/state changes control the form afterwards.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [],
+  );
+
+  const initialCurrencyCode =
+    activeDraft?.currencyCode ??
+    initialValues?.currencyCode ??
+    initialSmartDefaults.currencyCode ??
+    defaultCurrencyCode;
 
   const [step, setStep] = useState<1 | 2>(activeDraft?.step ?? 1);
   const [type, setType] = useState<TransactionType>(initialType);
@@ -149,13 +187,20 @@ export function TransactionForm({
     if (isEditing && initialValues?.accountId) {
       return initialValues.accountId;
     }
+    const prefKey = buildAccountPreferenceKey(initialType, initialCurrencyCode);
+    const effectivePrefMap = initialSmartDefaults.accountId
+      ? {
+          ...lastUsedAccountByTypeCurrency,
+          [prefKey]: initialSmartDefaults.accountId,
+        }
+      : lastUsedAccountByTypeCurrency;
     return (
       resolvePreferredAccountForTransaction({
         accounts,
         type: initialType,
         currencyCode: initialCurrencyCode,
         currentAccountId: initialValues?.accountId ?? null,
-        lastUsedAccountByTypeCurrency,
+        lastUsedAccountByTypeCurrency: effectivePrefMap,
         allowArchivedAccountId,
         preferLastUsedFirst: true,
       })?.id ?? null
@@ -169,7 +214,10 @@ export function TransactionForm({
   );
   const [title, setTitle] = useState(activeDraft?.title ?? initialValues?.title ?? '');
   const [categoryId, setCategoryId] = useState<string | null>(
-    activeDraft?.categoryId ?? initialValues?.categoryId ?? null,
+    activeDraft?.categoryId ??
+      initialValues?.categoryId ??
+      initialSmartDefaults.categoryId ??
+      null,
   );
   const [selectedTagIds, setSelectedTagIds] = useState<string[]>(
     activeDraft?.tagIds ?? initialValues?.tagIds ?? [],
@@ -178,16 +226,26 @@ export function TransactionForm({
   const defaultPm =
     paymentMethods.find((pm) => !pm.isArchived && pm.name.toLowerCase() === 'upi') ??
     paymentMethods.find((pm) => !pm.isArchived);
+  const smartDefaultPm =
+    !isEditing && !activeDraft && initialSmartDefaults.paymentMethodId
+      ? paymentMethods.find(
+          (pm) => !pm.isArchived && pm.id === initialSmartDefaults.paymentMethodId,
+        )
+      : undefined;
 
   const [paymentMethodId, setPaymentMethodId] = useState<string | null>(
     activeDraft
       ? activeDraft.paymentMethodId
       : initialValues?.paymentMethodId !== undefined
         ? initialValues.paymentMethodId
-        : (defaultPm?.id ?? null),
+        : (smartDefaultPm?.id ?? defaultPm?.id ?? null),
   );
   const [paymentMethodName, setPaymentMethodName] = useState<string>(
-    activeDraft?.paymentMethod ?? initialValues?.paymentMethod ?? defaultPm?.name ?? 'Cash',
+    activeDraft?.paymentMethod ??
+      initialValues?.paymentMethod ??
+      smartDefaultPm?.name ??
+      defaultPm?.name ??
+      'Cash',
   );
   const [transactionDate, setTransactionDate] = useState(
     activeDraft?.transactionDate ??
@@ -199,6 +257,19 @@ export function TransactionForm({
     activeDraft ? activeDraft.savingsPotId : (initialValues?.savingsPotId ?? null),
   );
   const [note, setNote] = useState(activeDraft?.note ?? initialValues?.note ?? '');
+
+  const hasInitialOptionalDetails = Boolean(
+    activeDraft
+      ? activeDraft.tagIds.length > 0 ||
+          Boolean(activeDraft.savingsPotId) ||
+          activeDraft.note.trim().length > 0
+      : (initialValues?.tagIds?.length ?? 0) > 0 ||
+          Boolean(initialValues?.savingsPotId) ||
+          Boolean(initialValues?.note?.trim()),
+  );
+  const [moreDetailsExpanded, setMoreDetailsExpanded] = useState<boolean>(
+    hasInitialOptionalDetails,
+  );
 
   const [stepError, setStepError] = useState<string | null>(null);
   const [submitting, setSubmitting] = useState(false);
@@ -283,6 +354,26 @@ export function TransactionForm({
     [paymentMethods, effectivePaymentMethodId, effectivePaymentMethodName],
   );
 
+  const effectiveAccountPreferenceMap = useMemo(() => {
+    if (isEditing) {
+      return lastUsedAccountByTypeCurrency;
+    }
+    const smartAccountId = resolveAccountDefaultWithLegacyFallback({
+      smartDefaults,
+      legacyLastUsedAccountMap: lastUsedAccountByTypeCurrency,
+      type,
+      currencyCode: effectiveCurrencyCode,
+      accounts,
+    });
+    if (!smartAccountId) {
+      return lastUsedAccountByTypeCurrency;
+    }
+    return {
+      ...lastUsedAccountByTypeCurrency,
+      [buildAccountPreferenceKey(type, effectiveCurrencyCode)]: smartAccountId,
+    };
+  }, [isEditing, smartDefaults, lastUsedAccountByTypeCurrency, type, effectiveCurrencyCode, accounts]);
+
   const effectiveAccount = useMemo(
     () =>
       resolvePreferredAccountForTransaction({
@@ -290,7 +381,7 @@ export function TransactionForm({
         type,
         currencyCode: effectiveCurrencyCode,
         currentAccountId: requestedAccountId,
-        lastUsedAccountByTypeCurrency,
+        lastUsedAccountByTypeCurrency: effectiveAccountPreferenceMap,
         allowArchivedAccountId,
       }),
     [
@@ -298,7 +389,7 @@ export function TransactionForm({
       type,
       effectiveCurrencyCode,
       requestedAccountId,
-      lastUsedAccountByTypeCurrency,
+      effectiveAccountPreferenceMap,
       allowArchivedAccountId,
     ],
   );
@@ -402,6 +493,33 @@ export function TransactionForm({
     [amountText, effectiveCurrencyCode, currencies],
   );
 
+  const hasPotBalanceError = Boolean(
+    type === 'expense' &&
+      selectedPotItem &&
+      effectiveAccount &&
+      parsedStepTwoMinor !== null &&
+      parsedStepTwoMinor > selectedPotItem.availableOnAccountMinor,
+  );
+  const isMoreDetailsOpen =
+    moreDetailsExpanded || Boolean(invalidPotReason) || hasPotBalanceError;
+
+  const moreDetailsSummary = useMemo(() => {
+    const parts: string[] = [];
+    if (selectedTags.length > 0) {
+      parts.push(`${selectedTags.length} tag${selectedTags.length === 1 ? '' : 's'}`);
+    }
+    if (type === 'expense' && (selectedPotItem || requestedPotRecord)) {
+      parts.push(selectedPotItem?.pot.name ?? requestedPotRecord?.name ?? 'Savings pot');
+    }
+    if (note.trim().length > 0) {
+      parts.push('Note');
+    }
+    if (parts.length > 0) {
+      return parts.join(' · ');
+    }
+    return type === 'expense' ? 'Tags, savings pot, note' : 'Tags, note';
+  }, [selectedTags.length, type, selectedPotItem, requestedPotRecord, note]);
+
   const buildDraftSnapshot = (
     overrides?: Partial<TransactionDraft>,
   ): TransactionDraft => ({
@@ -452,22 +570,65 @@ export function TransactionForm({
 
   const handleTypeChange = (nextType: TransactionType) => {
     setType(nextType);
+    const eligibility = {
+      accounts,
+      categories,
+      paymentMethods,
+      validCurrencyCodes: currencies.map((c) => c.code),
+    };
+    const nextSmartDefaults = isEditing
+      ? null
+      : getPreferredTransactionDefaults(smartDefaults, {
+          type: nextType,
+          currencyCode: effectiveCurrencyCode,
+          eligibility,
+        });
+
     const firstForType = categories.find(
       (c) => c.type === nextType && !c.isArchived,
     );
-    const nextCatId = firstForType?.id ?? null;
+    const nextCatId = nextSmartDefaults?.categoryId ?? firstForType?.id ?? null;
     setCategoryId(nextCatId);
+
+    const nextSmartAccountId = isEditing
+      ? null
+      : resolveAccountDefaultWithLegacyFallback({
+          smartDefaults,
+          legacyLastUsedAccountMap: lastUsedAccountByTypeCurrency,
+          type: nextType,
+          currencyCode: effectiveCurrencyCode,
+          accounts,
+        });
+    const nextPrefMap = nextSmartAccountId
+      ? {
+          ...lastUsedAccountByTypeCurrency,
+          [buildAccountPreferenceKey(nextType, effectiveCurrencyCode)]: nextSmartAccountId,
+        }
+      : lastUsedAccountByTypeCurrency;
+
     const nextPreferredAccount = resolvePreferredAccountForTransaction({
       accounts,
       type: nextType,
       currencyCode: effectiveCurrencyCode,
       currentAccountId: effectiveAccount?.id ?? requestedAccountId ?? null,
-      lastUsedAccountByTypeCurrency,
+      lastUsedAccountByTypeCurrency: nextPrefMap,
       allowArchivedAccountId,
       preferLastUsedFirst: true,
     });
     const nextAccountId = nextPreferredAccount?.id ?? null;
     setAccountId(nextAccountId);
+
+    const nextSmartPm =
+      !isEditing && nextSmartDefaults?.paymentMethodId
+        ? paymentMethods.find(
+            (pm) => !pm.isArchived && pm.id === nextSmartDefaults.paymentMethodId,
+          )
+        : undefined;
+    if (nextSmartPm) {
+      setPaymentMethodId(nextSmartPm.id);
+      setPaymentMethodName(nextSmartPm.name);
+    }
+
     const nextPotId = nextType === 'expense' ? requestedSavingsPotId : null;
     setSavingsPotId(nextPotId);
     setStepError(null);
@@ -476,6 +637,12 @@ export function TransactionForm({
       categoryId: nextCatId,
       accountId: nextAccountId,
       savingsPotId: nextPotId,
+      ...(nextSmartPm
+        ? {
+            paymentMethodId: nextSmartPm.id,
+            paymentMethod: nextSmartPm.name,
+          }
+        : {}),
     });
   };
 
@@ -550,6 +717,7 @@ export function TransactionForm({
     }
 
     if (invalidPotReason) {
+      setMoreDetailsExpanded(true);
       setStepError(invalidPotReason);
       return;
     }
@@ -562,6 +730,7 @@ export function TransactionForm({
           effectiveAccount.id === initialValues?.accountId &&
           validation.value.amountMinor <= (initialValues?.amountMinor ?? 0);
         if (!isSameHistoricalArchivedSpend) {
+          setMoreDetailsExpanded(true);
           setStepError('Archived savings pots cannot fund new or increased expenses.');
           return;
         }
@@ -572,6 +741,7 @@ export function TransactionForm({
           currency.code,
           { catalog: currencies },
         );
+        setMoreDetailsExpanded(true);
         setStepError(
           `Insufficient reserved balance in "${selectedPotItem.pot.name}" on ${effectiveAccount.name} (${availableFormatted} available).`,
         );
@@ -668,6 +838,8 @@ export function TransactionForm({
                   keyboardType={
                     currency.minorUnits === 0 ? 'number-pad' : 'decimal-pad'
                   }
+                  returnKeyType="next"
+                  onSubmitEditing={handleNext}
                   autoFocus
                   style={[styles.amountInputBig, { color: theme.text }]}
                   maxLength={14}
@@ -754,6 +926,8 @@ export function TransactionForm({
                   if (stepError) setStepError(null);
                 }}
                 placeholder="Transaction name"
+                autoFocus={!isEditing && !activeDraft && !title.trim()}
+                returnKeyType="done"
                 maxLength={100}
               />
 
@@ -795,64 +969,6 @@ export function TransactionForm({
                     </Text>
                   )}
                   <Ionicons name="chevron-down" size={18} color={theme.textMuted} />
-                </Pressable>
-              </View>
-
-              {/* Compact Tags selector opening TagSelectionModal */}
-              <View style={styles.selectorField}>
-                <Text style={[styles.fieldLabel, { color: theme.text }]}>
-                  Tags (Optional)
-                </Text>
-
-                <Pressable
-                  onPress={() => setTagModalVisible(true)}
-                  accessibilityRole="button"
-                  accessibilityLabel="Select tags"
-                  style={[
-                    styles.selectorButton,
-                    { backgroundColor: theme.surface, borderColor: theme.border },
-                  ]}>
-                  <View style={styles.inlineTagsWrap}>
-                    {selectedTags.map((tag) => (
-                      <View
-                        key={tag.id}
-                        style={[
-                          styles.inlineTagPill,
-                          {
-                            backgroundColor: theme.backgroundSelected,
-                            borderColor: theme.border,
-                          },
-                        ]}>
-                        <View
-                          style={[
-                            styles.tagDot,
-                            { backgroundColor: tag.color },
-                          ]}
-                        />
-                        <Text
-                          style={[
-                            styles.inlineTagText,
-                            { color: theme.text },
-                          ]}>
-                          {tag.name}
-                        </Text>
-                      </View>
-                    ))}
-                    <View
-                      style={[
-                        styles.addTagPill,
-                        {
-                          backgroundColor: theme.surfaceElevated,
-                          borderColor: theme.border,
-                        },
-                      ]}>
-                      <Ionicons name="add" size={14} color={theme.primary} />
-                      <Text style={[styles.addTagText, { color: theme.primary }]}>
-                        Add
-                      </Text>
-                    </View>
-                  </View>
-                  <Ionicons name="chevron-forward" size={18} color={theme.textMuted} />
                 </Pressable>
               </View>
 
@@ -929,142 +1045,6 @@ export function TransactionForm({
                 ) : null}
               </View>
 
-              {/* Optional Savings Pot funding selector for non-card expenses (also surfaced on invalid selection) */}
-              {type === 'expense' && (canPayFromPot || Boolean(requestedSavingsPotId)) ? (
-                <View style={styles.selectorField}>
-                  <Text style={[styles.fieldLabel, { color: theme.text }]}>
-                    Pay from Savings Pot (Optional)
-                  </Text>
-                  <Pressable
-                    onPress={() => setPotModalVisible(true)}
-                    disabled={!canPayFromPot || (eligiblePots.length === 0 && !selectedPotItem)}
-                    accessibilityRole="button"
-                    accessibilityLabel="Select Savings Pot"
-                    style={[
-                      styles.selectorButton,
-                      {
-                        backgroundColor: theme.surface,
-                        borderColor:
-                          invalidPotReason ||
-                          (selectedPotItem &&
-                            parsedStepTwoMinor !== null &&
-                            parsedStepTwoMinor > selectedPotItem.availableOnAccountMinor)
-                            ? theme.danger
-                            : theme.border,
-                        opacity:
-                          !canPayFromPot || (eligiblePots.length === 0 && !selectedPotItem)
-                            ? 0.65
-                            : 1,
-                      },
-                    ]}>
-                    {selectedPotItem && effectiveAccount ? (
-                      <View style={styles.selectorLeft}>
-                        <CategoryIcon
-                          icon={selectedPotItem.pot.icon}
-                          color={selectedPotItem.pot.color}
-                          size={28}
-                        />
-                        <View style={styles.accountTextWrap}>
-                          <Text
-                            style={[styles.selectorValue, { color: theme.text }]}
-                            numberOfLines={1}>
-                            {selectedPotItem.pot.name}
-                            {selectedPotItem.pot.isArchived ? ' (Archived)' : ''}
-                          </Text>
-                          <Text style={[styles.accountTypeSub, { color: theme.textMuted }]}>
-                            {formatMoney(
-                              selectedPotItem.availableOnAccountMinor,
-                              currency.code,
-                              { catalog: currencies },
-                            )}{' '}
-                            available on {effectiveAccount.name}
-                          </Text>
-                        </View>
-                      </View>
-                    ) : invalidPotReason && requestedPotRecord ? (
-                      <View style={styles.selectorLeft}>
-                        <CategoryIcon
-                          icon={requestedPotRecord.icon}
-                          color={theme.danger}
-                          size={28}
-                        />
-                        <View style={styles.accountTextWrap}>
-                          <Text
-                            style={[styles.selectorValue, { color: theme.danger }]}
-                            numberOfLines={1}>
-                            {requestedPotRecord.name} (Invalid for account)
-                          </Text>
-                          <Text style={[styles.accountTypeSub, { color: theme.danger }]}>
-                            Choose another pot or remove pot selection
-                          </Text>
-                        </View>
-                      </View>
-                    ) : (
-                      <Text
-                        style={[styles.selectorPlaceholder, { color: theme.textSecondary }]}>
-                        None (Unreserved Balance)
-                      </Text>
-                    )}
-                    <Ionicons name="chevron-down" size={18} color={theme.textMuted} />
-                  </Pressable>
-                  {invalidPotReason ? (
-                    <View
-                      style={[
-                        styles.invalidPotBox,
-                        {
-                          backgroundColor: theme.dangerSoft,
-                          borderColor: theme.danger,
-                        },
-                      ]}>
-                      <Text style={[styles.invalidPotText, { color: theme.danger }]}>
-                        {invalidPotReason}
-                      </Text>
-                      <View style={styles.invalidPotActions}>
-                        {canPayFromPot && eligiblePots.length > 0 ? (
-                          <Pressable
-                            onPress={() => setPotModalVisible(true)}
-                            accessibilityRole="button"
-                            style={[
-                              styles.invalidPotBtn,
-                              { backgroundColor: theme.surface, borderColor: theme.border },
-                            ]}>
-                            <Text style={[styles.invalidPotBtnText, { color: theme.primary }]}>
-                              Choose Another Pot
-                            </Text>
-                          </Pressable>
-                        ) : null}
-                        <Pressable
-                          onPress={() => {
-                            setSavingsPotId(null);
-                            syncDraftPatch({ savingsPotId: null });
-                            if (stepError) setStepError(null);
-                          }}
-                          accessibilityRole="button"
-                          style={[
-                            styles.invalidPotBtn,
-                            { backgroundColor: theme.surface, borderColor: theme.danger },
-                          ]}>
-                          <Text style={[styles.invalidPotBtnText, { color: theme.danger }]}>
-                            Remove Pot
-                          </Text>
-                        </Pressable>
-                      </View>
-                    </View>
-                  ) : eligiblePots.length === 0 && effectiveAccount ? (
-                    <Text style={[styles.accountTypeSub, { color: theme.textMuted }]}>
-                      No savings pots currently hold funds on {effectiveAccount.name}.
-                    </Text>
-                  ) : selectedPotItem &&
-                    effectiveAccount &&
-                    parsedStepTwoMinor !== null &&
-                    parsedStepTwoMinor > selectedPotItem.availableOnAccountMinor ? (
-                    <Text style={[styles.accountHelperLink, { color: theme.danger }]}>
-                      Amount exceeds reserved pot balance on {effectiveAccount.name}.
-                    </Text>
-                  ) : null}
-                </View>
-              ) : null}
-
               {/* Payment method selector */}
               <View style={styles.selectorField}>
                 <Text style={[styles.fieldLabel, { color: theme.text }]}>
@@ -1091,31 +1071,265 @@ export function TransactionForm({
                   <Ionicons name="chevron-forward" size={18} color={theme.textMuted} />
                 </Pressable>
               </View>
-
-              <AppInput
-                label="Note (Optional)"
-                value={note}
-                onChangeText={(text) => {
-                  setNote(text);
-                  syncDraftPatch({ note: text });
-                }}
-                placeholder="Add any extra details..."
-                multiline
-                maxLength={300}
-              />
             </AppCard>
 
-            {stepError ? (
+            {/* Expandable optional details section */}
+            <AppCard>
+              <Pressable
+                onPress={() => setMoreDetailsExpanded((prev) => !prev)}
+                accessibilityRole="button"
+                accessibilityLabel="More details"
+                accessibilityState={{ expanded: isMoreDetailsOpen }}
+                style={styles.moreDetailsToggle}>
+                <View style={styles.moreDetailsTextWrap}>
+                  <Text style={[styles.moreDetailsTitle, { color: theme.text }]}>
+                    More details
+                  </Text>
+                  <Text
+                    style={[styles.moreDetailsSubtitle, { color: theme.textMuted }]}
+                    numberOfLines={1}>
+                    {moreDetailsSummary}
+                  </Text>
+                </View>
+                <Ionicons
+                  name={isMoreDetailsOpen ? 'chevron-up' : 'chevron-down'}
+                  size={18}
+                  color={theme.textMuted}
+                />
+              </Pressable>
+
+              {isMoreDetailsOpen ? (
+                <View style={styles.moreDetailsContent}>
+                  <View
+                    style={[
+                      styles.moreDetailsDivider,
+                      { backgroundColor: theme.border },
+                    ]}
+                  />
+
+                  {/* Compact Tags selector opening TagSelectionModal */}
+                  <View style={styles.selectorField}>
+                    <Text style={[styles.fieldLabel, { color: theme.text }]}>
+                      Tags (Optional)
+                    </Text>
+
+                    <Pressable
+                      onPress={() => setTagModalVisible(true)}
+                      accessibilityRole="button"
+                      accessibilityLabel="Select tags"
+                      style={[
+                        styles.selectorButton,
+                        { backgroundColor: theme.surface, borderColor: theme.border },
+                      ]}>
+                      <View style={styles.inlineTagsWrap}>
+                        {selectedTags.map((tag) => (
+                          <View
+                            key={tag.id}
+                            style={[
+                              styles.inlineTagPill,
+                              {
+                                backgroundColor: theme.backgroundSelected,
+                                borderColor: theme.border,
+                              },
+                            ]}>
+                            <View
+                              style={[
+                                styles.tagDot,
+                                { backgroundColor: tag.color },
+                              ]}
+                            />
+                            <Text
+                              style={[
+                                styles.inlineTagText,
+                                { color: theme.text },
+                              ]}>
+                              {tag.name}
+                            </Text>
+                          </View>
+                        ))}
+                        <View
+                          style={[
+                            styles.addTagPill,
+                            {
+                              backgroundColor: theme.surfaceElevated,
+                              borderColor: theme.border,
+                            },
+                          ]}>
+                          <Ionicons name="add" size={14} color={theme.primary} />
+                          <Text style={[styles.addTagText, { color: theme.primary }]}>
+                            Add
+                          </Text>
+                        </View>
+                      </View>
+                      <Ionicons name="chevron-forward" size={18} color={theme.textMuted} />
+                    </Pressable>
+                  </View>
+
+                  {/* Optional Savings Pot funding selector for non-card expenses (also surfaced on invalid selection) */}
+                  {type === 'expense' && (canPayFromPot || Boolean(requestedSavingsPotId)) ? (
+                    <View style={styles.selectorField}>
+                      <Text style={[styles.fieldLabel, { color: theme.text }]}>
+                        Pay from Savings Pot (Optional)
+                      </Text>
+                      <Pressable
+                        onPress={() => setPotModalVisible(true)}
+                        disabled={!canPayFromPot || (eligiblePots.length === 0 && !selectedPotItem)}
+                        accessibilityRole="button"
+                        accessibilityLabel="Select Savings Pot"
+                        style={[
+                          styles.selectorButton,
+                          {
+                            backgroundColor: theme.surface,
+                            borderColor:
+                              invalidPotReason || hasPotBalanceError
+                                ? theme.danger
+                                : theme.border,
+                            opacity:
+                              !canPayFromPot || (eligiblePots.length === 0 && !selectedPotItem)
+                                ? 0.65
+                                : 1,
+                          },
+                        ]}>
+                        {selectedPotItem && effectiveAccount ? (
+                          <View style={styles.selectorLeft}>
+                            <CategoryIcon
+                              icon={selectedPotItem.pot.icon}
+                              color={selectedPotItem.pot.color}
+                              size={28}
+                            />
+                            <View style={styles.accountTextWrap}>
+                              <Text
+                                style={[styles.selectorValue, { color: theme.text }]}
+                                numberOfLines={1}>
+                                {selectedPotItem.pot.name}
+                                {selectedPotItem.pot.isArchived ? ' (Archived)' : ''}
+                              </Text>
+                              <Text style={[styles.accountTypeSub, { color: theme.textMuted }]}>
+                                {formatMoney(
+                                  selectedPotItem.availableOnAccountMinor,
+                                  currency.code,
+                                  { catalog: currencies },
+                                )}{' '}
+                                available on {effectiveAccount.name}
+                              </Text>
+                            </View>
+                          </View>
+                        ) : invalidPotReason && requestedPotRecord ? (
+                          <View style={styles.selectorLeft}>
+                            <CategoryIcon
+                              icon={requestedPotRecord.icon}
+                              color={theme.danger}
+                              size={28}
+                            />
+                            <View style={styles.accountTextWrap}>
+                              <Text
+                                style={[styles.selectorValue, { color: theme.danger }]}
+                                numberOfLines={1}>
+                                {requestedPotRecord.name} (Invalid for account)
+                              </Text>
+                              <Text style={[styles.accountTypeSub, { color: theme.danger }]}>
+                                Choose another pot or remove pot selection
+                              </Text>
+                            </View>
+                          </View>
+                        ) : (
+                          <Text
+                            style={[styles.selectorPlaceholder, { color: theme.textSecondary }]}>
+                            None (Unreserved Balance)
+                          </Text>
+                        )}
+                        <Ionicons name="chevron-down" size={18} color={theme.textMuted} />
+                      </Pressable>
+                      {invalidPotReason ? (
+                        <View
+                          style={[
+                            styles.invalidPotBox,
+                            {
+                              backgroundColor: theme.dangerSoft,
+                              borderColor: theme.danger,
+                            },
+                          ]}>
+                          <Text style={[styles.invalidPotText, { color: theme.danger }]}>
+                            {invalidPotReason}
+                          </Text>
+                          <View style={styles.invalidPotActions}>
+                            {canPayFromPot && eligiblePots.length > 0 ? (
+                              <Pressable
+                                onPress={() => setPotModalVisible(true)}
+                                accessibilityRole="button"
+                                style={[
+                                  styles.invalidPotBtn,
+                                  { backgroundColor: theme.surface, borderColor: theme.border },
+                                ]}>
+                                <Text style={[styles.invalidPotBtnText, { color: theme.primary }]}>
+                                  Choose Another Pot
+                                </Text>
+                              </Pressable>
+                            ) : null}
+                            <Pressable
+                              onPress={() => {
+                                setSavingsPotId(null);
+                                syncDraftPatch({ savingsPotId: null });
+                                if (stepError) setStepError(null);
+                              }}
+                              accessibilityRole="button"
+                              style={[
+                                styles.invalidPotBtn,
+                                { backgroundColor: theme.surface, borderColor: theme.danger },
+                              ]}>
+                              <Text style={[styles.invalidPotBtnText, { color: theme.danger }]}>
+                                Remove Pot
+                              </Text>
+                            </Pressable>
+                          </View>
+                        </View>
+                      ) : eligiblePots.length === 0 && effectiveAccount ? (
+                        <Text style={[styles.accountTypeSub, { color: theme.textMuted }]}>
+                          No savings pots currently hold funds on {effectiveAccount.name}.
+                        </Text>
+                      ) : hasPotBalanceError && effectiveAccount ? (
+                        <Text style={[styles.accountHelperLink, { color: theme.danger }]}>
+                          Amount exceeds reserved pot balance on {effectiveAccount.name}.
+                        </Text>
+                      ) : null}
+                    </View>
+                  ) : null}
+
+                  <AppInput
+                    label="Note (Optional)"
+                    value={note}
+                    onChangeText={(text) => {
+                      setNote(text);
+                      syncDraftPatch({ note: text });
+                    }}
+                    placeholder="Add any extra details..."
+                    multiline
+                    maxLength={300}
+                  />
+                </View>
+              ) : null}
+            </AppCard>
+          </ScrollView>
+
+          {stepError ? (
+            <View
+              style={[
+                styles.footerErrorWrap,
+                { backgroundColor: theme.background, borderTopColor: theme.border },
+              ]}>
               <Text style={[styles.errorText, { color: theme.danger }]}>
                 {stepError}
               </Text>
-            ) : null}
-          </ScrollView>
+            </View>
+          ) : null}
 
           <View
             style={[
               styles.footerBar,
-              { backgroundColor: theme.background, borderTopColor: theme.border },
+              {
+                backgroundColor: theme.background,
+                borderTopColor: stepError ? 'transparent' : theme.border,
+              },
             ]}>
             <View style={styles.footerSmallBtn}>
               <AppButton
@@ -1135,6 +1349,7 @@ export function TransactionForm({
                 label={submitLabel}
                 onPress={() => void handleSubmit()}
                 loading={submitting}
+                disabled={submitting}
                 fullWidth
               />
             </View>
@@ -1402,6 +1617,39 @@ const styles = StyleSheet.create({
     width: 7,
     height: 7,
     borderRadius: 4,
+  },
+  moreDetailsToggle: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: Spacing.two,
+    minHeight: 36,
+  },
+  moreDetailsTextWrap: {
+    flex: 1,
+    minWidth: 0,
+    gap: 2,
+  },
+  moreDetailsTitle: {
+    fontSize: 14,
+    fontWeight: '600',
+  },
+  moreDetailsSubtitle: {
+    fontSize: 12,
+    fontWeight: '500',
+  },
+  moreDetailsContent: {
+    gap: Spacing.three,
+  },
+  moreDetailsDivider: {
+    height: 1,
+    width: '100%',
+  },
+  footerErrorWrap: {
+    paddingHorizontal: Spacing.three,
+    paddingTop: Spacing.two,
+    paddingBottom: Spacing.one,
+    borderTopWidth: 1,
   },
   errorText: {
     fontSize: 13,

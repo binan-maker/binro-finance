@@ -4,10 +4,9 @@ import { useMemo, useState } from 'react';
 import { Pressable, ScrollView, StyleSheet, Text, View, useWindowDimensions } from 'react-native';
 
 import {
+  AppButton,
   AppCard,
   AppScreen,
-  CategoryIcon,
-  EmptyState,
   ErrorState,
   LoadingState,
   SignInReminderCard,
@@ -18,20 +17,14 @@ import { TransferRowItem } from '@/components/transactions/TransferRowItem';
 import { Radius, Spacing } from '@/constants/theme';
 import { useResolvedColorScheme, useTheme } from '@/hooks/use-theme';
 import {
-  buildActiveBudgetsReport,
-  buildDashboardFinancialOverview,
   buildRecentActivityFeed,
   calculatePeriodComparison,
   calculatePeriodSummary,
   getDashboardPeriodRanges,
   getDistinctTransactionCurrencies,
-  summarizeCurrencyAccounts,
-  summarizeCurrencyPots,
 } from '@/services/calculations/financialCalculations';
 import { useAppStore } from '@/store/app-store';
-import type { BudgetPeriod } from '@/types/models';
 import type { DashboardPeriod } from '@/types/reports';
-import { ACCOUNT_TYPE_LABELS } from '@/utils/accountSelection';
 import {
   formatTransactionDateTimeRowLabel,
   getTodayISODate,
@@ -45,12 +38,6 @@ const CYCLING_PERIODS: readonly DashboardPeriod[] = [
   'last_30',
   'all_time',
 ];
-
-const BUDGET_PERIOD_SHORT_LABELS: Record<BudgetPeriod, string> = {
-  monthly: 'Monthly',
-  biweekly: '2 Weeks',
-  yearly: 'Yearly',
-};
 
 export default function HomeScreen() {
   const theme = useTheme();
@@ -70,7 +57,6 @@ export default function HomeScreen() {
   const transfers = useAppStore((s) => s.transfers);
   const budgets = useAppStore((s) => s.budgets);
   const savingsPots = useAppStore((s) => s.savingsPots);
-  const savingsPotOperations = useAppStore((s) => s.savingsPotOperations);
   const notifications = useAppStore((s) => s.notifications);
   const authUser = useAppStore((s) => s.authUser);
   const authBusy = useAppStore((s) => s.authBusy);
@@ -125,44 +111,6 @@ export default function HomeScreen() {
     [period, todayISO, transactions],
   );
 
-  const accountSummary = useMemo(
-    () => summarizeCurrencyAccounts(accounts, transactions, activeCurrencyCode, transfers),
-    [accounts, transactions, activeCurrencyCode, transfers],
-  );
-
-  const potsSummary = useMemo(
-    () =>
-      summarizeCurrencyPots({
-        pots: savingsPots,
-        potOperations: savingsPotOperations,
-        accounts,
-        transactions,
-        transfers,
-        currencyCode: activeCurrencyCode,
-      }),
-    [savingsPots, savingsPotOperations, accounts, transactions, transfers, activeCurrencyCode],
-  );
-
-  const financialOverview = useMemo(
-    () =>
-      buildDashboardFinancialOverview({
-        accounts,
-        transactions,
-        transfers,
-        pots: savingsPots,
-        potOperations: savingsPotOperations,
-        currencyCode: activeCurrencyCode,
-      }),
-    [
-      accounts,
-      transactions,
-      transfers,
-      savingsPots,
-      savingsPotOperations,
-      activeCurrencyCode,
-    ],
-  );
-
   const periodSummary = useMemo(
     () =>
       calculatePeriodSummary({
@@ -189,18 +137,6 @@ export default function HomeScreen() {
     [transactions, activeCurrencyCode, periodRange],
   );
 
-  const activeBudgetsReport = useMemo(
-    () =>
-      buildActiveBudgetsReport({
-        budgets,
-        transactions,
-        categories,
-        currencyCode: activeCurrencyCode,
-        referenceDate: todayISO,
-      }),
-    [budgets, transactions, categories, activeCurrencyCode, todayISO],
-  );
-
   const categoryMap = useMemo(
     () => new Map(categories.map((c) => [c.id, c])),
     [categories],
@@ -212,24 +148,6 @@ export default function HomeScreen() {
   const potMap = useMemo(
     () => new Map(savingsPots.map((p) => [p.id, p])),
     [savingsPots],
-  );
-
-  const visiblePotSummaries = useMemo(
-    () =>
-      potsSummary.pots
-        .filter((p) => !p.pot.isArchived || p.currentBalanceMinor > 0)
-        .slice(0, 4),
-    [potsSummary.pots],
-  );
-
-  const visibleAccountItems = useMemo(
-    () => financialOverview.accounts.slice(0, 5),
-    [financialOverview.accounts],
-  );
-
-  const visibleBudgets = useMemo(
-    () => activeBudgetsReport.items.slice(0, 4),
-    [activeBudgetsReport.items],
   );
 
   const recentActivity = useMemo(
@@ -324,10 +242,15 @@ export default function HomeScreen() {
   const incomeIconBg = '#16A34A';
   const expenseIconBg = '#E11D48';
 
-  const hasDebtOrCard =
-    accountSummary.totalDebtMinor > 0 ||
-    accountSummary.totalCreditSurplusMinor > 0 ||
-    accountSummary.creditCardCount > 0;
+  const netCashFlowMinor = periodSummary.netMovementMinor;
+  const netCashFlowColor =
+    netCashFlowMinor > 0
+      ? theme.income
+      : netCashFlowMinor < 0
+        ? theme.expense
+        : theme.text;
+  const hasExpenseData =
+    periodSummary.totalExpensesMinor > 0 && periodSummary.categoryBreakdown.length > 0;
 
   return (
     <AppScreen>
@@ -411,7 +334,7 @@ export default function HomeScreen() {
         ]}>
         <View style={styles.cardTopRow}>
           <Text style={[styles.cardLabel, { color: mutedLabelColor }]}>
-            Net Worth
+            Net Cash Flow
           </Text>
           <Pressable
             onPress={cyclePeriod}
@@ -433,139 +356,19 @@ export default function HomeScreen() {
           style={[
             styles.balanceValue,
             {
-              color: theme.text,
+              color: netCashFlowColor,
               fontSize: isCompact ? 28 : 34,
             },
           ]}
           numberOfLines={1}
           adjustsFontSizeToFit
           minimumFontScale={0.55}>
-          {formatMoney(accountSummary.netPositionMinor, activeCurrencyCode, {
+          {formatMoney(netCashFlowMinor, activeCurrencyCode, {
+            showSign: netCashFlowMinor !== 0,
             catalog: currencies,
             symbolSpace: true,
           })}
         </Text>
-
-        {/* Assets, Reserved, Available, Debt Breakdown */}
-        <View
-          style={[
-            styles.positionGrid,
-            { borderColor: theme.border, backgroundColor: theme.surfaceElevated },
-          ]}>
-          <View style={styles.positionCell}>
-            <Text style={[styles.positionLabel, { color: mutedLabelColor }]}>
-              Total Assets
-            </Text>
-            <Text
-              style={[styles.positionValue, { color: theme.text }]}
-              numberOfLines={1}
-              adjustsFontSizeToFit
-              minimumFontScale={0.65}>
-              {formatMoney(accountSummary.totalAssetsMinor, activeCurrencyCode, {
-                catalog: currencies,
-              })}
-            </Text>
-          </View>
-
-          <View style={styles.positionCell}>
-            <Text style={[styles.positionLabel, { color: mutedLabelColor }]}>
-              Reserved in Pots
-            </Text>
-            <Text
-              style={[styles.positionValue, { color: theme.primary }]}
-              numberOfLines={1}
-              adjustsFontSizeToFit
-              minimumFontScale={0.65}>
-              {formatMoney(potsSummary.totalReservedMinor, activeCurrencyCode, {
-                catalog: currencies,
-              })}
-            </Text>
-          </View>
-
-          <View style={styles.positionCell}>
-            <Text style={[styles.positionLabel, { color: mutedLabelColor }]}>
-              Available to Spend
-            </Text>
-            <Text
-              style={[
-                styles.positionValue,
-                {
-                  color:
-                    potsSummary.totalUnreservedAssetsMinor < 0
-                      ? theme.expense
-                      : theme.income,
-                },
-              ]}
-              numberOfLines={1}
-              adjustsFontSizeToFit
-              minimumFontScale={0.65}>
-              {formatMoney(potsSummary.totalUnreservedAssetsMinor, activeCurrencyCode, {
-                catalog: currencies,
-              })}
-            </Text>
-          </View>
-
-          {hasDebtOrCard ? (
-            <View style={styles.positionCell}>
-              <Text style={[styles.positionLabel, { color: mutedLabelColor }]}>
-                {accountSummary.totalDebtMinor > 0 || accountSummary.totalCreditSurplusMinor === 0
-                  ? 'Credit Card Debt'
-                  : 'Card Credit'}
-              </Text>
-              <Text
-                style={[
-                  styles.positionValue,
-                  {
-                    color:
-                      accountSummary.totalDebtMinor > 0 ? theme.expense : theme.income,
-                  },
-                ]}
-                numberOfLines={1}
-                adjustsFontSizeToFit
-                minimumFontScale={0.65}>
-                {accountSummary.totalDebtMinor > 0
-                  ? formatMoney(accountSummary.totalDebtMinor, activeCurrencyCode, {
-                      catalog: currencies,
-                    })
-                  : formatMoney(
-                      accountSummary.totalCreditSurplusMinor,
-                      activeCurrencyCode,
-                      { catalog: currencies },
-                    )}
-              </Text>
-            </View>
-          ) : null}
-        </View>
-
-        {potsSummary.isOverReserved ? (
-          <Pressable
-            onPress={() => router.push('/pots')}
-            accessibilityRole="button"
-            style={[
-              styles.warningBanner,
-              {
-                backgroundColor: theme.warningSoft,
-                borderColor: theme.warning,
-              },
-            ]}>
-            <Ionicons name="warning-outline" size={16} color={theme.warning} />
-            <Text style={[styles.warningBannerText, { color: theme.text }]}>
-              Over-reserved by{' '}
-              {formatMoney(potsSummary.totalOverReservedMinor, activeCurrencyCode, {
-                catalog: currencies,
-              })}{' '}
-              across {potsSummary.overReservedAccountCount}{' '}
-              {potsSummary.overReservedAccountCount === 1 ? 'account' : 'accounts'}.
-            </Text>
-          </Pressable>
-        ) : null}
-
-        {financialOverview.excludedFromNetWorthCount > 0 ? (
-          <Text style={[styles.excludedHint, { color: mutedLabelColor }]}>
-            {financialOverview.excludedFromNetWorthCount}{' '}
-            {financialOverview.excludedFromNetWorthCount === 1 ? 'account' : 'accounts'} excluded from Net Worth
-          </Text>
-        ) : null}
 
         <View style={styles.balanceBottomRow}>
           <View style={styles.comparisonRow}>
@@ -628,7 +431,7 @@ export default function HomeScreen() {
         </View>
       </AppCard>
 
-      {/* Income, Expense & Net Cash Flow */}
+      {/* Income & Expense */}
       <View style={styles.splitRow}>
         <AppCard style={[styles.splitCard, isCompact && styles.splitCardCompact]}>
           <View style={styles.splitHorizontal}>
@@ -711,34 +514,6 @@ export default function HomeScreen() {
         </AppCard>
       </View>
 
-      <View
-        style={[
-          styles.netCashFlowStrip,
-          { backgroundColor: theme.surface, borderColor: theme.border },
-        ]}>
-        <Text style={[styles.netCashFlowLabel, { color: theme.textSecondary }]}>
-          {periodRange.label} Net Cash Flow
-        </Text>
-        <Text
-          style={[
-            styles.netCashFlowValue,
-            {
-              color:
-                periodSummary.netMovementMinor > 0
-                  ? theme.income
-                  : periodSummary.netMovementMinor < 0
-                    ? theme.expense
-                    : theme.textSecondary,
-            },
-          ]}
-          numberOfLines={1}>
-          {formatMoney(periodSummary.netMovementMinor, activeCurrencyCode, {
-            showSign: periodSummary.netMovementMinor !== 0,
-            catalog: currencies,
-          })}
-        </Text>
-      </View>
-
       {/* Optional Discoverable Google Sign-In Card (Signed out & not dismissed) */}
       {!authUser && !homeSignInReminderDismissed ? (
         <SignInReminderCard
@@ -752,518 +527,27 @@ export default function HomeScreen() {
         />
       ) : null}
 
-      {/* Account Overview */}
-      <AppCard>
-        <View style={styles.sectionHeaderRow}>
-          <Text style={[styles.sectionTitle, { color: theme.text }]}>
-            Accounts
-          </Text>
-          <Pressable
-            onPress={() => router.push('/accounts')}
-            hitSlop={8}
-            accessibilityRole="button"
-            accessibilityLabel="Manage Accounts">
-            <Text style={[styles.viewAllText, { color: viewAllBlue }]}>Manage</Text>
-          </Pressable>
-        </View>
-
-        {visibleAccountItems.length === 0 ? (
-          <EmptyState
-            icon="wallet-outline"
-            title={`No ${activeCurrencyCode} accounts yet`}
-            description="Add a bank, cash, wallet, or credit card account to track balances."
-            actionLabel="Add Account"
-            onAction={() => router.push('/accounts')}
-          />
-        ) : (
-          <View style={styles.listStack}>
-            {visibleAccountItems.map((item) => {
-              const isCredit = item.account.type === 'credit_card';
-              const typeLabel = ACCOUNT_TYPE_LABELS[item.account.type];
-              const subParts: string[] = [typeLabel];
-              if (item.account.isArchived) subParts.push('Archived');
-              if (!item.account.includeInNetWorth) subParts.push('Excluded');
-
-              let secondaryDetail = '';
-              if (isCredit) {
-                if (item.creditLimitMinor && item.creditLimitMinor > 0) {
-                  const availCredit = Math.max(0, item.creditLimitMinor - item.debtMinor);
-                  secondaryDetail = `Limit ${formatMoney(item.creditLimitMinor, activeCurrencyCode, { catalog: currencies })} · Avail ${formatMoney(availCredit, activeCurrencyCode, { catalog: currencies })}`;
-                } else {
-                  secondaryDetail = 'Credit card account';
-                }
-              } else if (item.reservedInPotsMinor > 0) {
-                secondaryDetail = `Reserved ${formatMoney(item.reservedInPotsMinor, activeCurrencyCode, { catalog: currencies })} · Free ${formatMoney(item.unreservedAvailableMinor, activeCurrencyCode, { catalog: currencies })}`;
-              } else if (item.account.isDefault) {
-                secondaryDetail = 'Default account';
-              }
-
-              return (
-                <Pressable
-                  key={item.account.id}
-                  onPress={() => router.push(`/accounts/${item.account.id}`)}
-                  accessibilityRole="button"
-                  accessibilityLabel={`Open account ${item.account.name}`}
-                  style={({ pressed }) => [
-                    styles.itemRow,
-                    {
-                      backgroundColor: theme.surfaceElevated,
-                      borderColor: item.isOverReserved ? theme.warning : theme.border,
-                    },
-                    pressed && styles.pressed,
-                  ]}>
-                  <View
-                    style={[
-                      styles.itemIconBox,
-                      {
-                        backgroundColor: isCredit
-                          ? theme.warningSoft
-                          : theme.primarySoft,
-                      },
-                    ]}>
-                    <Ionicons
-                      name={
-                        isCredit
-                          ? 'card-outline'
-                          : item.account.type === 'cash'
-                            ? 'cash-outline'
-                            : item.account.type === 'wallet'
-                              ? 'phone-portrait-outline'
-                              : 'business-outline'
-                      }
-                      size={18}
-                      color={isCredit ? theme.warning : theme.primary}
-                    />
-                  </View>
-
-                  <View style={styles.itemCenter}>
-                    <View style={styles.itemTitleRow}>
-                      <Text
-                        style={[styles.itemTitle, { color: theme.text }]}
-                        numberOfLines={1}>
-                        {item.account.name}
-                      </Text>
-                      <Text
-                        style={[styles.itemBadgeText, { color: theme.textSecondary }]}
-                        numberOfLines={1}>
-                        {subParts.join(' · ')}
-                      </Text>
-                    </View>
-                    {secondaryDetail ? (
-                      <Text
-                        style={[
-                          styles.itemSub,
-                          {
-                            color: item.isOverReserved
-                              ? theme.warning
-                              : theme.textSecondary,
-                          },
-                        ]}
-                        numberOfLines={1}>
-                        {secondaryDetail}
-                      </Text>
-                    ) : null}
-                  </View>
-
-                  <View style={styles.itemRight}>
-                    {isCredit ? (
-                      <>
-                        <Text
-                          style={[
-                            styles.itemAmt,
-                            {
-                              color:
-                                item.debtMinor > 0
-                                  ? theme.expense
-                                  : item.creditSurplusMinor > 0
-                                    ? theme.income
-                                    : theme.text,
-                            },
-                          ]}
-                          numberOfLines={1}>
-                          {item.debtMinor > 0
-                            ? formatMoney(item.debtMinor, activeCurrencyCode, {
-                                catalog: currencies,
-                              })
-                            : item.creditSurplusMinor > 0
-                              ? `+${formatMoney(item.creditSurplusMinor, activeCurrencyCode, { catalog: currencies })}`
-                              : formatMoney(0, activeCurrencyCode, { catalog: currencies })}
-                        </Text>
-                        <Text
-                          style={[
-                            styles.itemAmtSub,
-                            {
-                              color:
-                                item.debtMinor > 0
-                                  ? theme.expense
-                                  : theme.textSecondary,
-                            },
-                          ]}>
-                          {item.debtMinor > 0
-                            ? 'Debt'
-                            : item.creditSurplusMinor > 0
-                              ? 'Credit'
-                              : 'Settled'}
-                        </Text>
-                      </>
-                    ) : (
-                      <Text
-                        style={[
-                          styles.itemAmt,
-                          {
-                            color:
-                              item.assetBalanceMinor < 0 ? theme.expense : theme.text,
-                          },
-                        ]}
-                        numberOfLines={1}>
-                        {formatMoney(item.assetBalanceMinor, activeCurrencyCode, {
-                          catalog: currencies,
-                        })}
-                      </Text>
-                    )}
-                  </View>
-                </Pressable>
-              );
-            })}
-
-            {financialOverview.accounts.length > visibleAccountItems.length ? (
-              <Pressable
-                onPress={() => router.push('/accounts')}
-                style={styles.moreLinkRow}>
-                <Text style={[styles.viewAllText, { color: viewAllBlue }]}>
-                  View all {financialOverview.accounts.length} accounts
-                </Text>
-              </Pressable>
-            ) : null}
-          </View>
-        )}
-      </AppCard>
-
       {/* Compact Expense Overview Card */}
-      <AppCard>
-        <View style={styles.cardTopRow}>
-          <Text style={[styles.sectionTitle, { color: theme.text }]}>
-            Expense Overview
-          </Text>
-          <Text style={[styles.periodCaption, { color: theme.textSecondary }]}>
-            {periodRange.label}
-          </Text>
-        </View>
-        <CategoryDonutChart
-          items={periodSummary.categoryBreakdown}
-          totalMinor={periodSummary.totalExpensesMinor}
-          currencyCode={activeCurrencyCode}
-          catalog={currencies}
-          compact
-          maxLegendItems={5}
-        />
-      </AppCard>
-
-      {/* Virtual Savings Pots Section */}
-      <AppCard>
-        <View style={styles.sectionHeaderRow}>
-          <View>
+      {hasExpenseData ? (
+        <AppCard>
+          <View style={styles.cardTopRow}>
             <Text style={[styles.sectionTitle, { color: theme.text }]}>
-              Savings Pots ({potsSummary.activePotCount})
+              Expense Overview
             </Text>
-            <Text style={[styles.sectionSubCaption, { color: theme.textSecondary }]}>
-              Reserved{' '}
-              {formatMoney(potsSummary.totalReservedMinor, activeCurrencyCode, {
-                catalog: currencies,
-              })}{' '}
-              · Available{' '}
-              {formatMoney(potsSummary.totalUnreservedAssetsMinor, activeCurrencyCode, {
-                catalog: currencies,
-              })}
+            <Text style={[styles.periodCaption, { color: theme.textSecondary }]}>
+              {periodRange.label}
             </Text>
           </View>
-          <Pressable
-            onPress={() => router.push('/pots')}
-            hitSlop={8}
-            accessibilityRole="button"
-            accessibilityLabel="Manage Savings Pots">
-            <Text style={[styles.viewAllText, { color: viewAllBlue }]}>Manage</Text>
-          </Pressable>
-        </View>
-
-        {visiblePotSummaries.length === 0 ? (
-          <EmptyState
-            icon="sparkles-outline"
-            title={`No ${activeCurrencyCode} savings pots yet`}
-            description="Reserve money toward goals inside your existing asset accounts."
-            actionLabel="Create Pot"
-            onAction={() => router.push('/pots/new')}
+          <CategoryDonutChart
+            items={periodSummary.categoryBreakdown}
+            totalMinor={periodSummary.totalExpensesMinor}
+            currencyCode={activeCurrencyCode}
+            catalog={currencies}
+            compact
+            maxLegendItems={5}
           />
-        ) : (
-          <View style={styles.listStack}>
-            {visiblePotSummaries.map((potSummary) => {
-              const { pot } = potSummary;
-              const backingLabel =
-                potSummary.backingAccounts.length === 0
-                  ? 'No reserved funds yet'
-                  : potSummary.backingAccounts.length === 1
-                    ? `Backed by ${potSummary.backingAccounts[0].accountName}`
-                    : `Backed by ${potSummary.backingAccounts[0].accountName} +${potSummary.backingAccounts.length - 1}`;
-              const hasTarget =
-                potSummary.targetAmountMinor !== null && potSummary.targetAmountMinor > 0;
-              const clampedProgress = Math.min(Math.max(potSummary.progressPercent, 0), 100);
-
-              return (
-                <Pressable
-                  key={pot.id}
-                  onPress={() => router.push(`/pots/${pot.id}`)}
-                  accessibilityRole="button"
-                  accessibilityLabel={`Open savings pot ${pot.name}`}
-                  style={({ pressed }) => [
-                    styles.potRowCard,
-                    {
-                      backgroundColor: theme.surfaceElevated,
-                      borderColor: theme.border,
-                    },
-                    pressed && styles.pressed,
-                  ]}>
-                  <View style={styles.potRowTop}>
-                    <View
-                      style={[
-                        styles.itemIconBox,
-                        { backgroundColor: `${pot.color || theme.primary}20` },
-                      ]}>
-                      <Ionicons
-                        name="sparkles-outline"
-                        size={17}
-                        color={pot.color || theme.primary}
-                      />
-                    </View>
-                    <View style={styles.itemCenter}>
-                      <Text
-                        style={[styles.itemTitle, { color: theme.text }]}
-                        numberOfLines={1}>
-                        {pot.name}
-                        {pot.isArchived ? ' (Archived)' : ''}
-                      </Text>
-                      <Text
-                        style={[styles.itemSub, { color: theme.textSecondary }]}
-                        numberOfLines={1}>
-                        {backingLabel}
-                      </Text>
-                    </View>
-                    <View style={styles.itemRight}>
-                      <Text style={[styles.itemAmt, { color: theme.text }]} numberOfLines={1}>
-                        {formatMoney(potSummary.currentBalanceMinor, activeCurrencyCode, {
-                          catalog: currencies,
-                        })}
-                      </Text>
-                      {hasTarget && potSummary.targetAmountMinor !== null ? (
-                        <Text
-                          style={[
-                            styles.itemAmtSub,
-                            {
-                              color: potSummary.isGoalReached
-                                ? theme.income
-                                : theme.textSecondary,
-                            },
-                          ]}>
-                          {potSummary.isGoalReached
-                            ? 'Goal reached'
-                            : `of ${formatMoney(potSummary.targetAmountMinor, activeCurrencyCode, { catalog: currencies })}`}
-                        </Text>
-                      ) : null}
-                    </View>
-                  </View>
-
-                  {hasTarget ? (
-                    <View style={styles.progressWrap}>
-                      <View
-                        style={[
-                          styles.progressTrack,
-                          { backgroundColor: theme.border },
-                        ]}>
-                        <View
-                          style={[
-                            styles.progressFill,
-                            {
-                              width: `${clampedProgress}%`,
-                              backgroundColor: potSummary.isGoalReached
-                                ? theme.income
-                                : pot.color || theme.primary,
-                            },
-                          ]}
-                        />
-                      </View>
-                      <Text style={[styles.progressCaption, { color: theme.textSecondary }]}>
-                        {potSummary.progressPercent.toFixed(0)}%
-                      </Text>
-                    </View>
-                  ) : null}
-                </Pressable>
-              );
-            })}
-
-            {potsSummary.pots.filter((p) => !p.pot.isArchived || p.currentBalanceMinor > 0)
-              .length > visiblePotSummaries.length ? (
-              <Pressable
-                onPress={() => router.push('/pots')}
-                style={styles.moreLinkRow}>
-                <Text style={[styles.viewAllText, { color: viewAllBlue }]}>
-                  View all savings pots
-                </Text>
-              </Pressable>
-            ) : null}
-          </View>
-        )}
-      </AppCard>
-
-      {/* Budget Progress Section */}
-      <AppCard>
-        <View style={styles.sectionHeaderRow}>
-          <View>
-            <Text style={[styles.sectionTitle, { color: theme.text }]}>
-              Budget Progress
-            </Text>
-            {activeBudgetsReport.activeCount > 0 ? (
-              <Text style={[styles.sectionSubCaption, { color: theme.textSecondary }]}>
-                {activeBudgetsReport.activeCount} active ·{' '}
-                {activeBudgetsReport.exceededCount > 0
-                  ? `${activeBudgetsReport.exceededCount} exceeded`
-                  : activeBudgetsReport.warningCount > 0
-                    ? `${activeBudgetsReport.warningCount} near limit`
-                    : 'All on track'}
-              </Text>
-            ) : null}
-          </View>
-          <Pressable
-            onPress={() => router.push('/budgets')}
-            hitSlop={8}
-            accessibilityRole="button"
-            accessibilityLabel="Manage Budgets">
-            <Text style={[styles.viewAllText, { color: viewAllBlue }]}>Manage</Text>
-          </Pressable>
-        </View>
-
-        {visibleBudgets.length === 0 ? (
-          <EmptyState
-            icon="pie-chart-outline"
-            title={`No active ${activeCurrencyCode} budgets`}
-            description="Set monthly, biweekly, or yearly spending limits to monitor your pace."
-            actionLabel="Set Budget"
-            onAction={() => router.push('/budgets')}
-          />
-        ) : (
-          <View style={styles.listStack}>
-            {visibleBudgets.map((progress) => {
-              const title = progress.categoryName ?? 'Overall Budget';
-              const barColor =
-                progress.status === 'exceeded'
-                  ? theme.expense
-                  : progress.status === 'warning'
-                    ? theme.warning
-                    : theme.primary;
-              const clampedPct = Math.min(Math.max(progress.percentageUsed, 0), 100);
-              const periodLabel = BUDGET_PERIOD_SHORT_LABELS[progress.budget.period];
-
-              return (
-                <Pressable
-                  key={progress.budget.id}
-                  onPress={() => router.push('/budgets')}
-                  accessibilityRole="button"
-                  accessibilityLabel={`Open budget ${title}`}
-                  style={({ pressed }) => [
-                    styles.potRowCard,
-                    {
-                      backgroundColor: theme.surfaceElevated,
-                      borderColor:
-                        progress.status === 'exceeded' ? theme.expense : theme.border,
-                    },
-                    pressed && styles.pressed,
-                  ]}>
-                  <View style={styles.potRowTop}>
-                    {progress.budget.categoryId ? (
-                      <CategoryIcon
-                        icon={progress.categoryIcon ?? 'tag'}
-                        color={progress.categoryColor ?? theme.primary}
-                        imageUri={progress.categoryImageUri}
-                        size={34}
-                      />
-                    ) : (
-                      <View
-                        style={[
-                          styles.itemIconBox,
-                          { backgroundColor: theme.primarySoft },
-                        ]}>
-                        <Ionicons name="pie-chart-outline" size={18} color={theme.primary} />
-                      </View>
-                    )}
-
-                    <View style={styles.itemCenter}>
-                      <View style={styles.itemTitleRow}>
-                        <Text
-                          style={[styles.itemTitle, { color: theme.text }]}
-                          numberOfLines={1}>
-                          {title}
-                        </Text>
-                        <Text
-                          style={[styles.itemBadgeText, { color: theme.textSecondary }]}>
-                          {periodLabel}
-                        </Text>
-                      </View>
-                      <Text
-                        style={[styles.itemSub, { color: theme.textSecondary }]}
-                        numberOfLines={1}>
-                        {formatMoney(progress.spentMinor, activeCurrencyCode, {
-                          catalog: currencies,
-                        })}{' '}
-                        of{' '}
-                        {formatMoney(progress.budget.amountMinor, activeCurrencyCode, {
-                          catalog: currencies,
-                        })}
-                      </Text>
-                    </View>
-
-                    <View style={styles.itemRight}>
-                      <Text style={[styles.itemAmt, { color: barColor }]} numberOfLines={1}>
-                        {progress.percentageUsed.toFixed(0)}%
-                      </Text>
-                      <Text style={[styles.itemAmtSub, { color: barColor }]} numberOfLines={1}>
-                        {progress.isExceeded
-                          ? `Over ${formatMoney(Math.abs(progress.remainingMinor), activeCurrencyCode, { catalog: currencies })}`
-                          : `${formatMoney(progress.remainingMinor, activeCurrencyCode, { catalog: currencies })} left`}
-                      </Text>
-                    </View>
-                  </View>
-
-                  <View style={styles.progressWrap}>
-                    <View
-                      style={[
-                        styles.progressTrack,
-                        { backgroundColor: theme.border },
-                      ]}>
-                      <View
-                        style={[
-                          styles.progressFill,
-                          {
-                            width: `${clampedPct}%`,
-                            backgroundColor: barColor,
-                          },
-                        ]}
-                      />
-                    </View>
-                  </View>
-                </Pressable>
-              );
-            })}
-
-            {activeBudgetsReport.items.length > visibleBudgets.length ? (
-              <Pressable
-                onPress={() => router.push('/budgets')}
-                style={styles.moreLinkRow}>
-                <Text style={[styles.viewAllText, { color: viewAllBlue }]}>
-                  View all {activeBudgetsReport.items.length} budgets
-                </Text>
-              </Pressable>
-            ) : null}
-          </View>
-        )}
-      </AppCard>
+        </AppCard>
+      ) : null}
 
       {/* Recent Activity (Transactions & Transfers) */}
       <View style={styles.recentHeader}>
@@ -1281,13 +565,29 @@ export default function HomeScreen() {
       </View>
 
       {recentActivity.length === 0 ? (
-        <EmptyState
-          icon="receipt-outline"
-          title="No activity recorded yet"
-          description="Tap the + button to record your first income, expense, or transfer."
-          actionLabel="Add Transaction"
-          onAction={() => router.push('/transactions/add')}
-        />
+        <View
+          style={[
+            styles.emptyActivityContainer,
+            { backgroundColor: theme.surface, borderColor: theme.border },
+          ]}>
+          <View
+            style={[
+              styles.emptyActivityIconCircle,
+              { backgroundColor: theme.surfaceElevated },
+            ]}>
+            <Ionicons name="receipt-outline" size={28} color={theme.textSecondary} />
+          </View>
+          <Text style={[styles.emptyActivityTitle, { color: theme.text }]}>
+            No activity recorded yet
+          </Text>
+          <View style={styles.emptyActivityActionWrap}>
+            <AppButton
+              label="Add Transaction"
+              onPress={() => router.push('/transactions/add')}
+              size="sm"
+            />
+          </View>
+        </View>
       ) : (
         <View style={styles.recentList}>
           {recentActivity.map((entry) => {
@@ -1417,45 +717,6 @@ const styles = StyleSheet.create({
     fontWeight: '800',
     letterSpacing: -0.6,
   },
-  positionGrid: {
-    flexDirection: 'row',
-    flexWrap: 'wrap',
-    borderRadius: Radius.md,
-    borderWidth: 1,
-    padding: Spacing.two + 2,
-    gap: Spacing.two,
-  },
-  positionCell: {
-    minWidth: '45%',
-    flex: 1,
-    gap: 2,
-  },
-  positionLabel: {
-    fontSize: 11,
-    fontWeight: '600',
-  },
-  positionValue: {
-    fontSize: 14,
-    fontWeight: '700',
-  },
-  warningBanner: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: Spacing.two,
-    paddingHorizontal: Spacing.two + 2,
-    paddingVertical: Spacing.two,
-    borderRadius: Radius.md,
-    borderWidth: 1,
-  },
-  warningBannerText: {
-    flex: 1,
-    fontSize: 12,
-    fontWeight: '600',
-  },
-  excludedHint: {
-    fontSize: 11,
-    fontWeight: '500',
-  },
   balanceBottomRow: {
     flexDirection: 'row',
     alignItems: 'flex-end',
@@ -1531,135 +792,13 @@ const styles = StyleSheet.create({
   splitAmount: {
     fontWeight: '700',
   },
-  netCashFlowStrip: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    justifyContent: 'space-between',
-    paddingHorizontal: Spacing.three,
-    paddingVertical: Spacing.two + 2,
-    borderRadius: Radius.md,
-    borderWidth: 1,
-  },
-  netCashFlowLabel: {
-    fontSize: 13,
-    fontWeight: '600',
-  },
-  netCashFlowValue: {
-    fontSize: 14,
-    fontWeight: '800',
-  },
-  sectionHeaderRow: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    justifyContent: 'space-between',
-    gap: Spacing.two,
-  },
   sectionTitle: {
     fontSize: 16,
     fontWeight: '700',
   },
-  sectionSubCaption: {
-    fontSize: 12,
-    fontWeight: '500',
-    marginTop: 2,
-  },
   periodCaption: {
     fontSize: 12,
     fontWeight: '600',
-  },
-  listStack: {
-    gap: Spacing.two,
-    marginTop: Spacing.one,
-  },
-  itemRow: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: Spacing.two + 2,
-    paddingHorizontal: Spacing.two + 2,
-    paddingVertical: Spacing.two + 2,
-    borderRadius: Radius.md,
-    borderWidth: 1,
-  },
-  itemIconBox: {
-    width: 34,
-    height: 34,
-    borderRadius: Radius.md,
-    alignItems: 'center',
-    justifyContent: 'center',
-    flexShrink: 0,
-  },
-  itemCenter: {
-    flex: 1,
-    minWidth: 0,
-    gap: 2,
-  },
-  itemTitleRow: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 6,
-  },
-  itemTitle: {
-    fontSize: 14,
-    fontWeight: '700',
-    flexShrink: 1,
-  },
-  itemBadgeText: {
-    fontSize: 11,
-    fontWeight: '600',
-  },
-  itemSub: {
-    fontSize: 11,
-    fontWeight: '500',
-  },
-  itemRight: {
-    alignItems: 'flex-end',
-    gap: 1,
-    flexShrink: 0,
-  },
-  itemAmt: {
-    fontSize: 14,
-    fontWeight: '700',
-  },
-  itemAmtSub: {
-    fontSize: 11,
-    fontWeight: '600',
-  },
-  potRowCard: {
-    paddingHorizontal: Spacing.two + 2,
-    paddingVertical: Spacing.two + 2,
-    borderRadius: Radius.md,
-    borderWidth: 1,
-    gap: Spacing.two,
-  },
-  potRowTop: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: Spacing.two + 2,
-  },
-  progressWrap: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: Spacing.two,
-  },
-  progressTrack: {
-    flex: 1,
-    height: 6,
-    borderRadius: 3,
-    overflow: 'hidden',
-  },
-  progressFill: {
-    height: '100%',
-    borderRadius: 3,
-  },
-  progressCaption: {
-    fontSize: 11,
-    fontWeight: '700',
-    minWidth: 32,
-    textAlign: 'right',
-  },
-  moreLinkRow: {
-    alignItems: 'center',
-    paddingVertical: Spacing.one,
   },
   recentHeader: {
     flexDirection: 'row',
@@ -1672,5 +811,28 @@ const styles = StyleSheet.create({
   },
   recentList: {
     gap: Spacing.two,
+  },
+  emptyActivityContainer: {
+    borderRadius: Radius.lg,
+    borderWidth: 1,
+    padding: Spacing.four,
+    alignItems: 'center',
+    gap: Spacing.two,
+  },
+  emptyActivityIconCircle: {
+    width: 56,
+    height: 56,
+    borderRadius: 28,
+    alignItems: 'center',
+    justifyContent: 'center',
+    marginBottom: Spacing.one,
+  },
+  emptyActivityTitle: {
+    fontSize: 16,
+    fontWeight: '600',
+    textAlign: 'center',
+  },
+  emptyActivityActionWrap: {
+    marginTop: Spacing.two,
   },
 });

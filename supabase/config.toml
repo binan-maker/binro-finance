@@ -1,0 +1,2 @@
+[functions.parse-money-message]
+verify_jwt = true

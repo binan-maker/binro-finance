@@ -1,6 +1,7 @@
+import Ionicons from '@expo/vector-icons/Ionicons';
 import { useLocalSearchParams, useRouter } from 'expo-router';
 import { useEffect } from 'react';
-import { StyleSheet, View } from 'react-native';
+import { Pressable, StyleSheet, Text, View } from 'react-native';
 import { SafeAreaView } from 'react-native-safe-area-context';
 
 import { AppHeader } from '@/components/common';
@@ -8,8 +9,9 @@ import {
   TransactionForm,
   type TransactionFormValues,
 } from '@/components/forms/TransactionForm';
-import { Spacing } from '@/constants/theme';
+import { Radius, Spacing } from '@/constants/theme';
 import { useTheme } from '@/hooks/use-theme';
+import { isMoneyAssistantBackendConfigured } from '@/services/assistant/moneyAssistantService';
 import { useAppStore } from '@/store/app-store';
 import type { TransactionType } from '@/types/models';
 import { isValidISODate } from '@/utils/date';
@@ -65,12 +67,37 @@ export default function AddTransactionScreen() {
     }
   };
 
+  const assistantEnabled = isMoneyAssistantBackendConfigured();
+
   return (
     <SafeAreaView
       edges={['top', 'bottom', 'left', 'right']}
       style={[styles.safeArea, { backgroundColor: theme.background }]}>
       <View style={styles.headerWrap}>
-        <AppHeader title="New Transaction" showBack onBackPress={handleClose} />
+        <AppHeader
+          title="New Transaction"
+          showBack
+          onBackPress={handleClose}
+          rightAction={
+            assistantEnabled ? (
+              <Pressable
+                onPress={() => router.push('/assistant')}
+                accessibilityRole="button"
+                accessibilityLabel="Open AI Money Assistant"
+                style={({ pressed }) => [
+                  styles.aiButton,
+                  {
+                    backgroundColor: theme.primarySoft,
+                    borderColor: theme.primary,
+                    opacity: pressed ? 0.72 : 1,
+                  },
+                ]}>
+                <Ionicons name="sparkles-outline" size={14} color={theme.primary} />
+                <Text style={[styles.aiButtonText, { color: theme.primary }]}>AI</Text>
+              </Pressable>
+            ) : undefined
+          }
+        />
       </View>
 
       <TransactionForm
@@ -102,5 +129,18 @@ const styles = StyleSheet.create({
   headerWrap: {
     paddingHorizontal: Spacing.three,
     paddingTop: Spacing.two,
+  },
+  aiButton: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 4,
+    paddingHorizontal: Spacing.two + 2,
+    paddingVertical: 6,
+    borderRadius: Radius.full,
+    borderWidth: 1,
+  },
+  aiButtonText: {
+    fontSize: 12,
+    fontWeight: '700',
   },
 });

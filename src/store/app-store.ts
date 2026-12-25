@@ -96,6 +96,17 @@ import {
 import { addDaysToISODate, getTodayISODate, parseISODateParts } from '@/utils/date';
 import { formatMoney } from '@/utils/money';
 import { reconcileLocalAndRemoteProfile } from '@/utils/profile';
+import {
+  buildAccountDefaultKey,
+  clearSmartDefaults,
+  createEmptySmartDefaultsState,
+  loadSmartDefaults,
+  recordTransactionSmartDefaults,
+  recordTransferSmartDefaults,
+  saveSmartDefaults,
+  serializeSmartDefaultsState,
+  type SmartDefaultsState,
+} from '@/utils/smartDefaults';
 
 const HOME_SIGNIN_REMINDER_DISMISSED_KEY = 'binro_home_signin_reminder_dismissed';
 const TRANSACTIONS_SIGNIN_REMINDER_DISMISSED_KEY =
@@ -216,6 +227,7 @@ interface AppStoreState {
   homeSignInReminderDismissed: boolean;
   transactionsSignInReminderDismissed: boolean;
   lastUsedAccountByTypeCurrency: Record<string, string>;
+  smartDefaults: SmartDefaultsState;
 
   initializeApp: () => Promise<void>;
   refreshData: () => Promise<void>;
@@ -399,6 +411,7 @@ export const useAppStore = create<AppStoreState>((set, get) => {
     homeSignInReminderDismissed: false,
     transactionsSignInReminderDismissed: false,
     lastUsedAccountByTypeCurrency: {},
+    smartDefaults: createEmptySmartDefaultsState(),
 
     initializeApp: async () => {
       if (get().isLoading) return;
@@ -411,15 +424,18 @@ export const useAppStore = create<AppStoreState>((set, get) => {
         let homeDismissed = false;
         let txDismissed = false;
         let lastUsedAccountByTypeCurrency: Record<string, string> = {};
+        let smartDefaults: SmartDefaultsState = createEmptySmartDefaultsState();
         try {
-          const [rawHome, rawTx, rawLastUsedAccounts] = await Promise.all([
+          const [rawHome, rawTx, rawLastUsedAccounts, loadedSmartDefaults] = await Promise.all([
             AsyncStorage.getItem(HOME_SIGNIN_REMINDER_DISMISSED_KEY),
             AsyncStorage.getItem(TRANSACTIONS_SIGNIN_REMINDER_DISMISSED_KEY),
             AsyncStorage.getItem(LAST_USED_ACCOUNT_BY_TYPE_CURRENCY_KEY),
+            loadSmartDefaults(),
           ]);
           homeDismissed = rawHome === 'true';
           txDismissed = rawTx === 'true';
           lastUsedAccountByTypeCurrency = parseLastUsedAccountMap(rawLastUsedAccounts);
+          smartDefaults = loadedSmartDefaults;
         } catch {
           // Default to visible / empty when local preference storage is unavailable
         }
@@ -447,6 +463,7 @@ export const useAppStore = create<AppStoreState>((set, get) => {
           homeSignInReminderDismissed: homeDismissed,
           transactionsSignInReminderDismissed: txDismissed,
           lastUsedAccountByTypeCurrency,
+          smartDefaults,
           ...snapshot,
         });
 
@@ -678,22 +695,63 @@ export const useAppStore = create<AppStoreState>((set, get) => {
           repositories.sync.getPendingOutboxCount(),
         ]);
 
-      let nextLastUsedMap = get().lastUsedAccountByTypeCurrency;
+      const prevLastUsedMap = get().lastUsedAccountByTypeCurrency;
+      const prevSmartDefaults = get().smartDefaults;
+      const { categories, paymentMethods, currencies } = get();
+
+      const nextSmartDefaults = recordTransactionSmartDefaults(
+        prevSmartDefaults,
+        {
+          type: created.type,
+          currencyCode: created.currencyCode,
+          categoryId: created.categoryId,
+          accountId: created.accountId,
+          paymentMethodId: created.paymentMethodId,
+        },
+        {
+          accounts,
+          categories,
+          paymentMethods,
+          validCurrencyCodes: currencies.map((c) => c.code),
+        },
+        {
+          legacyLastUsedAccountMap: prevLastUsedMap,
+        },
+      );
+
+      if (
+        serializeSmartDefaultsState(prevSmartDefaults) !==
+        serializeSmartDefaultsState(nextSmartDefaults)
+      ) {
+        try {
+          await saveSmartDefaults(nextSmartDefaults);
+        } catch {
+          // Non-fatal preference persistence failure
+        }
+      }
+
+      // Keep legacy account preference key synchronized with the authoritative smart default
+      // so a single non-promoted selection never overrides the two-consecutive-selection rule.
+      let nextLastUsedMap = prevLastUsedMap;
       if (created.accountId) {
-        const usedAccount = accounts.find((acc) => acc.id === created.accountId);
-        if (usedAccount && !usedAccount.isArchived) {
+        const smartAccountKey = buildAccountDefaultKey(created.type, created.currencyCode);
+        const authoritativeAccountId =
+          nextSmartDefaults.slots[smartAccountKey]?.activeDefaultId ?? null;
+        if (authoritativeAccountId) {
           const prefKey = buildAccountPreferenceKey(created.type, created.currencyCode);
-          nextLastUsedMap = {
-            ...nextLastUsedMap,
-            [prefKey]: created.accountId,
-          };
-          try {
-            await AsyncStorage.setItem(
-              LAST_USED_ACCOUNT_BY_TYPE_CURRENCY_KEY,
-              JSON.stringify(nextLastUsedMap),
-            );
-          } catch {
-            // Non-fatal preference persistence failure
+          if (nextLastUsedMap[prefKey] !== authoritativeAccountId) {
+            nextLastUsedMap = {
+              ...nextLastUsedMap,
+              [prefKey]: authoritativeAccountId,
+            };
+            try {
+              await AsyncStorage.setItem(
+                LAST_USED_ACCOUNT_BY_TYPE_CURRENCY_KEY,
+                JSON.stringify(nextLastUsedMap),
+              );
+            } catch {
+              // Non-fatal preference persistence failure
+            }
           }
         }
       }
@@ -705,6 +763,7 @@ export const useAppStore = create<AppStoreState>((set, get) => {
         savingsPots,
         pendingOutboxCount,
         lastUsedAccountByTypeCurrency: nextLastUsedMap,
+        smartDefaults: nextSmartDefaults,
       });
 
       void trackAnalyticsEvent('transaction_created', {
@@ -800,7 +859,35 @@ export const useAppStore = create<AppStoreState>((set, get) => {
         repositories.accounts.getAll({ includeArchived: true }),
         repositories.sync.getPendingOutboxCount(),
       ]);
-      set({ transfers, accounts, pendingOutboxCount });
+
+      const prevSmartDefaults = get().smartDefaults;
+      const nextSmartDefaults = recordTransferSmartDefaults(
+        prevSmartDefaults,
+        {
+          kind: created.kind,
+          fromAccountId: created.fromAccountId,
+          toAccountId: created.toAccountId,
+          currencyCode: created.currencyCode,
+        },
+        accounts,
+      );
+      if (
+        serializeSmartDefaultsState(prevSmartDefaults) !==
+        serializeSmartDefaultsState(nextSmartDefaults)
+      ) {
+        try {
+          await saveSmartDefaults(nextSmartDefaults);
+        } catch {
+          // Non-fatal preference persistence failure
+        }
+      }
+
+      set({
+        transfers,
+        accounts,
+        pendingOutboxCount,
+        smartDefaults: nextSmartDefaults,
+      });
       scheduleBackgroundSync();
       return created;
     },
@@ -1107,6 +1194,7 @@ export const useAppStore = create<AppStoreState>((set, get) => {
             AsyncStorage.removeItem(HOME_SIGNIN_REMINDER_DISMISSED_KEY),
             AsyncStorage.removeItem(TRANSACTIONS_SIGNIN_REMINDER_DISMISSED_KEY),
             AsyncStorage.removeItem(LAST_USED_ACCOUNT_BY_TYPE_CURRENCY_KEY),
+            clearSmartDefaults(),
           ]);
         } catch {
           // Non-fatal
@@ -1136,6 +1224,7 @@ export const useAppStore = create<AppStoreState>((set, get) => {
           homeSignInReminderDismissed: false,
           transactionsSignInReminderDismissed: false,
           lastUsedAccountByTypeCurrency: {},
+          smartDefaults: createEmptySmartDefaultsState(),
           isLoading: false,
         });
       } catch {
@@ -1297,7 +1386,10 @@ export const useAppStore = create<AppStoreState>((set, get) => {
         }
 
         try {
-          await AsyncStorage.removeItem(LAST_USED_ACCOUNT_BY_TYPE_CURRENCY_KEY);
+          await Promise.all([
+            AsyncStorage.removeItem(LAST_USED_ACCOUNT_BY_TYPE_CURRENCY_KEY),
+            clearSmartDefaults(),
+          ]);
         } catch {
           // Non-fatal
         }
@@ -1311,6 +1403,7 @@ export const useAppStore = create<AppStoreState>((set, get) => {
           authUser: conflict.newProfile,
           accountSwitchConflict: null,
           lastUsedAccountByTypeCurrency: {},
+          smartDefaults: createEmptySmartDefaultsState(),
         });
       } finally {
         set({ authBusy: false });
@@ -1418,6 +1511,7 @@ export const useAppStore = create<AppStoreState>((set, get) => {
             AsyncStorage.removeItem(HOME_SIGNIN_REMINDER_DISMISSED_KEY),
             AsyncStorage.removeItem(TRANSACTIONS_SIGNIN_REMINDER_DISMISSED_KEY),
             AsyncStorage.removeItem(LAST_USED_ACCOUNT_BY_TYPE_CURRENCY_KEY),
+            clearSmartDefaults(),
           ]);
         } catch {
           // Non-fatal
@@ -1451,6 +1545,7 @@ export const useAppStore = create<AppStoreState>((set, get) => {
           homeSignInReminderDismissed: false,
           transactionsSignInReminderDismissed: false,
           lastUsedAccountByTypeCurrency: {},
+          smartDefaults: createEmptySmartDefaultsState(),
         });
       } finally {
         set({ authBusy: false });

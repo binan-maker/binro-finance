@@ -762,17 +762,21 @@ describe('BinRo Stage 6 Dashboard & Reports Integration', () => {
       'utf8',
     );
 
-    // Dashboard contracts & integrations
-    expect(indexSrc).toContain('summarizeCurrencyAccounts');
+    // Dashboard contracts & integrations (simplified Home focused on income & expenses)
+    expect(indexSrc).toContain('calculatePeriodSummary');
     expect(indexSrc).not.toContain('summarizeTransactions(');
-    expect(indexSrc).toContain('buildDashboardFinancialOverview');
-    expect(indexSrc).toContain('buildActiveBudgetsReport');
     expect(indexSrc).toContain('buildRecentActivityFeed');
-    expect(indexSrc).toContain('Savings Pots');
     expect(indexSrc).toContain('potName=');
     expect(indexSrc).toContain('TransferRowItem');
     expect(indexSrc).toContain('Net Cash Flow');
-    expect(indexSrc).toContain('Budget Progress');
+    expect(indexSrc).toContain('Total Income');
+    expect(indexSrc).toContain('Total Expense');
+    expect(indexSrc).toContain('Expense Overview');
+    expect(indexSrc).toContain('hasExpenseData');
+    expect(indexSrc).not.toContain('netCashFlowStrip');
+    expect(indexSrc).not.toContain('Net Worth');
+    expect(indexSrc).not.toContain('Savings Pots');
+    expect(indexSrc).not.toContain('Budget Progress');
     expect(indexSrc).toContain('ErrorState');
     expect(indexSrc).toContain('LoadingState');
 

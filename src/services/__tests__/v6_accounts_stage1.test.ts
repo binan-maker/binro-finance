@@ -704,13 +704,13 @@ describe('V6 Stage 1: Accounts Foundation (Migrations, Calculations, Repository,
       path.join(repoRoot, 'src', 'app', '(tabs)', 'index.tsx'),
       'utf8',
     );
-    expect(homeScreen).toContain('summarizeCurrencyAccounts');
     expect(homeScreen).not.toContain('summarizeTransactions(');
 
     const accountsScreen = fs.readFileSync(
       path.join(repoRoot, 'src', 'app', 'accounts', 'index.tsx'),
       'utf8',
     );
+    expect(accountsScreen).toContain('summarizeAccountsByCurrency');
     expect(accountsScreen).toContain("typeInput !== 'credit_card'");
     expect(accountsScreen).toContain('totalCreditSurplusMinor');
 

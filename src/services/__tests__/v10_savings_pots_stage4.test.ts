@@ -982,7 +982,6 @@ describe('BinRo Stage 4 Virtual Savings Pots (V10)', () => {
     const potsAllocate = fs.readFileSync(path.join(root, 'src/app/pots/allocate.tsx'), 'utf8');
     const potsRelease = fs.readFileSync(path.join(root, 'src/app/pots/release.tsx'), 'utf8');
     const potsMove = fs.readFileSync(path.join(root, 'src/app/pots/move.tsx'), 'utf8');
-    const homeScreen = fs.readFileSync(path.join(root, 'src/app/(tabs)/index.tsx'), 'utf8');
     const settingsScreen = fs.readFileSync(path.join(root, 'src/app/(tabs)/settings.tsx'), 'utf8');
     const accountsIndex = fs.readFileSync(path.join(root, 'src/app/accounts/index.tsx'), 'utf8');
     const accountDetail = fs.readFileSync(path.join(root, 'src/app/accounts/[id].tsx'), 'utf8');
@@ -991,12 +990,12 @@ describe('BinRo Stage 4 Virtual Savings Pots (V10)', () => {
     const transferDetail = fs.readFileSync(path.join(root, 'src/app/transfers/[id].tsx'), 'utf8');
 
     expect(potsIndex).toContain('summarizePotsByCurrency');
+    expect(potsIndex).toContain('Savings Pots');
     expect(potsNew).toContain('savingRef.current');
     expect(potsDetail).toContain('calculatePotBalanceSummary');
     expect(potsAllocate).toContain('calculateAccountUnreservedBalanceMinor');
     expect(potsRelease).toContain('backingAccounts');
     expect(potsMove).toContain('getEligibleDestinationPotsForMove');
-    expect(homeScreen).toContain('Savings Pots');
     expect(settingsScreen).toContain("'/pots'");
     expect(accountsIndex).toContain("'/pots'");
     expect(accountDetail).toContain('calculateAccountReservationSummary');

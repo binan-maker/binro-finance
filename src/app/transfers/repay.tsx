@@ -36,6 +36,7 @@ import {
 } from '@/utils/accountSelection';
 import { getTodayISODate } from '@/utils/date';
 import { formatMinorToMajorInput, formatMoney, parseMajorToMinor } from '@/utils/money';
+import { getPreferredRepaymentDefaults } from '@/utils/smartDefaults';
 import { validateTransferInput } from '@/utils/validation';
 
 export default function CreditCardRepaymentScreen() {
@@ -49,6 +50,7 @@ export default function CreditCardRepaymentScreen() {
   const transfers = useAppStore((s) => s.transfers);
   const savingsPotOperations = useAppStore((s) => s.savingsPotOperations);
   const currencies = useAppStore((s) => s.currencies);
+  const smartDefaults = useAppStore((s) => s.smartDefaults);
   const createTransfer = useAppStore((s) => s.createTransfer);
 
   const creditCards = useMemo(
@@ -61,11 +63,18 @@ export default function CreditCardRepaymentScreen() {
       const matched = creditCards.find((c) => c.id === initialCardId);
       if (matched) return matched;
     }
+    const smartCardId = getPreferredRepaymentDefaults(smartDefaults, {
+      accounts,
+    }).cardId;
+    if (smartCardId) {
+      const smartMatched = creditCards.find((c) => c.id === smartCardId);
+      if (smartMatched) return smartMatched;
+    }
     const cardWithDebt = creditCards.find(
       (c) => calculateCreditCardDebtMinor(c, transactions, transfers) > 0,
     );
     return cardWithDebt ?? creditCards[0] ?? null;
-  }, [initialCardId, creditCards, transactions, transfers]);
+  }, [initialCardId, smartDefaults, accounts, creditCards, transactions, transfers]);
 
   const [selectedCardId, setSelectedCardId] = useState<string | null>(
     defaultCard?.id ?? null,
@@ -86,9 +95,17 @@ export default function CreditCardRepaymentScreen() {
     [accounts, selectedCard],
   );
 
-  const [selectedSourceId, setSelectedSourceId] = useState<string | null>(
-    () => payFromCandidates[0]?.id ?? null,
-  );
+  const [selectedSourceId, setSelectedSourceId] = useState<string | null>(() => {
+    if (!defaultCard) return null;
+    const smartSourceId = getPreferredRepaymentDefaults(smartDefaults, {
+      accounts,
+      cardId: defaultCard.id,
+    }).fromAccountId;
+    if (smartSourceId && payFromCandidates.some((s) => s.id === smartSourceId)) {
+      return smartSourceId;
+    }
+    return payFromCandidates[0]?.id ?? null;
+  });
   const [amountInput, setAmountInput] = useState('');
   const [transferDate, setTransferDate] = useState(getTodayISODate());
   const [noteInput, setNoteInput] = useState('');
@@ -154,7 +171,15 @@ export default function CreditCardRepaymentScreen() {
         currencyCode: nextCard.currencyCode,
       });
       if (!nextSources.some((s) => s.id === selectedSourceId)) {
-        setSelectedSourceId(nextSources[0]?.id ?? null);
+        const smartSourceId = getPreferredRepaymentDefaults(smartDefaults, {
+          accounts,
+          cardId: nextCard.id,
+        }).fromAccountId;
+        const nextSourceId =
+          smartSourceId && nextSources.some((s) => s.id === smartSourceId)
+            ? smartSourceId
+            : (nextSources[0]?.id ?? null);
+        setSelectedSourceId(nextSourceId);
       }
     }
     setCardPickerOpen(false);

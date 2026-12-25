@@ -36,6 +36,7 @@ import {
 } from '@/utils/accountSelection';
 import { getTodayISODate } from '@/utils/date';
 import { formatMinorToMajorInput, formatMoney, parseMajorToMinor } from '@/utils/money';
+import { getPreferredTransferDefaults } from '@/utils/smartDefaults';
 import { validateTransferInput } from '@/utils/validation';
 
 export default function NewTransferScreen() {
@@ -51,6 +52,7 @@ export default function NewTransferScreen() {
   const transfers = useAppStore((s) => s.transfers);
   const savingsPotOperations = useAppStore((s) => s.savingsPotOperations);
   const currencies = useAppStore((s) => s.currencies);
+  const smartDefaults = useAppStore((s) => s.smartDefaults);
   const createTransfer = useAppStore((s) => s.createTransfer);
 
   const sourceCandidates = useMemo(
@@ -63,6 +65,25 @@ export default function NewTransferScreen() {
       const matched = sourceCandidates.find((a) => a.id === initialFromAccountId);
       if (matched) return matched;
     }
+    const crossCurrencyDefaults = getPreferredTransferDefaults(smartDefaults, {
+      accounts,
+    });
+    if (crossCurrencyDefaults.fromAccountId) {
+      const smartMatched = sourceCandidates.find(
+        (a) => a.id === crossCurrencyDefaults.fromAccountId,
+      );
+      if (smartMatched) return smartMatched;
+    }
+    const workspaceDefaults = getPreferredTransferDefaults(smartDefaults, {
+      accounts,
+      currencyCode: settings.currencyCode,
+    });
+    if (workspaceDefaults.fromAccountId) {
+      const smartMatched = sourceCandidates.find(
+        (a) => a.id === workspaceDefaults.fromAccountId,
+      );
+      if (smartMatched) return smartMatched;
+    }
     const primaryMatch = sourceCandidates.find(
       (a) => a.currencyCode === settings.currencyCode && a.isDefault,
     );
@@ -72,7 +93,7 @@ export default function NewTransferScreen() {
       sourceCandidates[0] ??
       null
     );
-  }, [initialFromAccountId, sourceCandidates, settings.currencyCode]);
+  }, [initialFromAccountId, smartDefaults, accounts, sourceCandidates, settings.currencyCode]);
 
   const [selectedSourceId, setSelectedSourceId] = useState<string | null>(
     defaultSource?.id ?? null,
@@ -82,6 +103,14 @@ export default function NewTransferScreen() {
     const dests = getEligibleTransferDestinationAccounts(accounts, {
       fromAccount: defaultSource,
     });
+    const smartDestId = getPreferredTransferDefaults(smartDefaults, {
+      accounts,
+      currencyCode: defaultSource.currencyCode,
+      sourceAccountId: defaultSource.id,
+    }).toAccountId;
+    if (smartDestId && dests.some((d) => d.id === smartDestId)) {
+      return smartDestId;
+    }
     return dests[0]?.id ?? null;
   });
   const [amountInput, setAmountInput] = useState('');
@@ -160,7 +189,18 @@ export default function NewTransferScreen() {
       fromAccount: nextFrom,
     });
     if (!nextDests.some((d) => d.id === selectedDestId)) {
-      setSelectedDestId(nextDests[0]?.id ?? null);
+      const smartDestId = nextFrom
+        ? getPreferredTransferDefaults(smartDefaults, {
+            accounts,
+            currencyCode: nextFrom.currencyCode,
+            sourceAccountId: nextFrom.id,
+          }).toAccountId
+        : null;
+      const nextDestId =
+        smartDestId && nextDests.some((d) => d.id === smartDestId)
+          ? smartDestId
+          : (nextDests[0]?.id ?? null);
+      setSelectedDestId(nextDestId);
     }
     setSourcePickerOpen(false);
     setFormError(null);

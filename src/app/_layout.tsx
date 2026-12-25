@@ -224,6 +224,7 @@ export default function RootLayout() {
         <Stack.Screen name="pots/release" />
         <Stack.Screen name="pots/move" />
         <Stack.Screen name="transactions/add" options={{ presentation: 'modal' }} />
+        <Stack.Screen name="assistant/index" options={{ presentation: 'modal' }} />
         <Stack.Screen name="transactions/filters" />
         <Stack.Screen name="transactions/[id]" />
         <Stack.Screen name="notifications/index" />
